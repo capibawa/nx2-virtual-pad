@@ -1,0 +1,331 @@
+//! Wired USB worker: watches for a cable-connected Pro Controller 2, switches it to its
+//! full input report and feeds the same pipeline as BLE. Commands and flash reads follow
+//! SDL's `SDL_hidapi_switch2.c` (zlib).
+
+mod winusb;
+
+use crate::hidhide;
+use crate::pipeline::{Feed, Slot};
+use crate::protocol::{self as p, InputReport, StickCalibration};
+use crate::state::{Shared, Status};
+use anyhow::{Result, anyhow, bail};
+use hidapi::{HidApi, HidDevice};
+use std::ffi::CString;
+use std::thread;
+use std::time::{Duration, Instant};
+use winusb::WinUsb;
+
+const POLL: Duration = Duration::from_secs(1);
+const STALL: Duration = Duration::from_secs(3);
+
+pub fn spawn(shared: Shared) {
+    thread::Builder::new()
+        .name("usb".into())
+        .spawn(move || {
+            let mut api = match HidApi::new() {
+                Ok(a) => a,
+                Err(e) => {
+                    shared.log(format!("Wired USB unavailable: {e}"));
+                    return;
+                }
+            };
+            // A device that failed before sending input is skipped until it is unplugged.
+            let mut failed: Option<CString> = None;
+            loop {
+                api.refresh_devices().ok();
+                let found = find(&api);
+                if found.is_none() {
+                    failed = None;
+                }
+                if let Some(dev) = found.filter(|f| failed.as_ref() != Some(&f.path))
+                    && let Err(end) = session(&api, &dev, &shared)
+                {
+                    shared.log(format!("Wired session ended: {:#}", end.error));
+                    if !end.got_input {
+                        failed = Some(dev.path);
+                    }
+                }
+                thread::sleep(POLL);
+            }
+        })
+        .expect("spawn usb thread");
+}
+
+struct Found {
+    path: CString,
+    /// PnP instance id of the HID node, e.g. `HID\VID_057E&PID_2069&MI_00\8&ABC&0&0000`.
+    instance: String,
+}
+
+/// Why a session ended, and whether input ever arrived (if not, don't retry in a loop).
+struct SessionEnd {
+    error: anyhow::Error,
+    got_input: bool,
+}
+
+fn end(error: impl Into<anyhow::Error>, got_input: bool) -> SessionEnd {
+    SessionEnd { error: error.into(), got_input }
+}
+
+/// A physical wired Pro Controller 2; our own USB/IP device is excluded by serial.
+fn find(api: &HidApi) -> Option<Found> {
+    api.device_list()
+        .filter(|d| d.vendor_id() == p::NINTENDO_VENDOR_ID && d.product_id() == p::PRO_CONTROLLER2_PID)
+        .filter(|d| !d.serial_number().unwrap_or_default().to_uppercase().contains("NX2EMU"))
+        .min_by_key(|d| !(d.usage_page() == 0x01 && matches!(d.usage(), 0x04 | 0x05)))
+        .map(|d| Found { path: d.path().to_owned(), instance: instance_id(&d.path().to_string_lossy()) })
+}
+
+/// `\\?\HID#VID_057E&PID_2069&MI_00#8&abc&0&0000#{guid}` → `HID\VID_057E&PID_2069&MI_00\8&ABC&0&0000`.
+fn instance_id(path: &str) -> String {
+    let s = path.trim_start_matches(r"\\?\").trim_start_matches(r"\\.\");
+    let s = s.find("#{").map_or(s, |i| &s[..i]);
+    s.replace('#', r"\").to_uppercase()
+}
+
+fn session(api: &HidApi, found: &Found, shared: &Shared) -> Result<(), SessionEnd> {
+    // Waits for a Bluetooth session to hand over. Declared first so it is released last,
+    // after the virtual pad and the HidHide state below are gone.
+    let _claim = shared.claim_usb();
+    shared.set_status(Status::Connecting("Wired: initializing".into()));
+    shared.log("Wired Pro Controller 2 found");
+    let dev = api.open_path(&found.path).map_err(|e| end(anyhow!("opening HID device: {e}"), false))?;
+
+    let mut chan = match WinUsb::open(&found.instance) {
+        Ok(w) => Channel::WinUsb(w),
+        Err(e) => {
+            shared.log(format!("WinUSB command interface unavailable ({e:#}); using HID output reports"));
+            Channel::Hid
+        }
+    };
+    chan.startup(&dev);
+    let cal = match &chan {
+        Channel::WinUsb(w) => stick_calibration(w),
+        Channel::Hid => Default::default(), // output reports can't return replies
+    };
+
+    let mut feed = Feed::new(shared, true);
+    feed.attach(shared, Slot::Pro, cal);
+    shared.set_status(Status::Connected(format!("{} (USB)", Slot::Pro.name())));
+    shared.log(format!("Connected over USB ({})", chan.name()));
+
+    let mut cloak = Cloak { instance: found.instance.clone(), failed: false };
+    let result = read_loop(&dev, &mut chan, &mut feed, &mut cloak, shared);
+    cloak.set(false, shared);
+    result
+}
+
+fn read_loop(
+    dev: &HidDevice,
+    chan: &mut Channel,
+    feed: &mut Feed,
+    cloak: &mut Cloak,
+    shared: &Shared,
+) -> Result<(), SessionEnd> {
+    let mut got_input = false;
+    let mut full_report = false;
+    let mut last_input = Instant::now();
+    let mut last_init = Instant::now();
+    let mut last_cloak = Instant::now() - Duration::from_secs(1);
+    let mut retries = 0;
+    let mut buf = [0u8; 64];
+    loop {
+        if last_cloak.elapsed() > Duration::from_millis(250) {
+            last_cloak = Instant::now();
+            // Only hide once something can replace it, or games would see no controller.
+            let want = shared.settings.hide_real() && shared.read(|i| i.active_pad.is_some());
+            cloak.set(want, shared);
+        }
+        let n = dev.read_timeout(&mut buf, 100).map_err(|e| end(anyhow!("controller unplugged ({e})"), got_input))?;
+        if n == 0 {
+            feed.idle(shared);
+            if last_input.elapsed() > STALL {
+                return Err(end(anyhow!("no input for {} s", STALL.as_secs()), got_input));
+            }
+            continue;
+        }
+        last_input = Instant::now();
+        let Some(r) = p::usb_to_common(&buf[..n]).and_then(|b| InputReport::parse(&b)) else { continue };
+        got_input = true;
+        if buf[0] == p::REPORT_COMMON {
+            full_report = true;
+        } else if !full_report && retries < 3 && last_init.elapsed() > Duration::from_secs(1) {
+            // Still on the power-on report: the pad sometimes ignores early commands.
+            retries += 1;
+            last_init = Instant::now();
+            chan.startup(dev);
+            if retries == 3 {
+                shared.log("Controller stayed in basic mode: buttons and sticks work, no motion");
+            }
+        }
+        feed.report(shared, Slot::Pro, &r);
+    }
+}
+
+/// Drives HidHide for this controller; `hidhide` owns the hidden state.
+struct Cloak {
+    instance: String,
+    /// Hiding failed; don't retry (and re-log) every tick.
+    failed: bool,
+}
+
+impl Cloak {
+    fn set(&mut self, want: bool, shared: &Shared) {
+        if want == hidhide::is_hidden() || (want && self.failed) {
+            return;
+        }
+        let r = if want { hidhide::hide(&self.instance) } else { hidhide::unhide() };
+        match r {
+            Ok(()) => shared.log(if want {
+                "Real controller hidden from other apps (HidHide)"
+            } else {
+                "Real controller visible to other apps again"
+            }),
+            Err(e) if want => {
+                self.failed = true;
+                if shared.read(|i| i.hidhide_installed) {
+                    shared.log(format!("Couldn't hide the real controller: {e:#}"));
+                }
+            }
+            Err(e) => shared.log(format!("Couldn't unhide the real controller: {e:#}")),
+        }
+        let hidden = hidhide::is_hidden();
+        shared.with(|i| i.real_hidden = hidden);
+    }
+}
+
+enum Channel {
+    WinUsb(WinUsb),
+    Hid,
+}
+
+impl Channel {
+    fn name(&self) -> &'static str {
+        match self {
+            Channel::WinUsb(_) => "WinUSB",
+            Channel::Hid => "HID fallback",
+        }
+    }
+
+    fn startup(&mut self, dev: &HidDevice) {
+        for (c, s, data) in p::usb_init() {
+            let r = match self {
+                Channel::WinUsb(w) => send(w, c, s, &data).map(drop),
+                Channel::Hid => {
+                    let mut report = vec![p::HID_OUTPUT_REPORT];
+                    report.extend(p::command(p::Transport::Usb, c, s, &data));
+                    report.resize(1 + p::HID_OUTPUT_LEN, 0);
+                    dev.write(&report).map(drop).map_err(|e| anyhow!("{e}"))
+                }
+            };
+            if let Err(e) = r {
+                log::warn!("usb init {c:02x}:{s:02x} failed: {e:#}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// The vendor bulk pipe pair; a trait so tests can stand in for the controller.
+trait Bulk {
+    fn write(&self, data: &[u8]) -> Result<()>;
+    fn read(&self) -> Result<Vec<u8>>;
+}
+
+impl Bulk for WinUsb {
+    fn write(&self, data: &[u8]) -> Result<()> {
+        WinUsb::write(self, data)
+    }
+    fn read(&self) -> Result<Vec<u8>> {
+        WinUsb::read(self)
+    }
+}
+
+/// Sends a command and returns the whole reply. Like SDL, only the echoed command byte
+/// is checked; the rest of the reply header isn't documented.
+fn send(b: &impl Bulk, cmd: u8, sub: u8, data: &[u8]) -> Result<Vec<u8>> {
+    b.write(&p::command(p::Transport::Usb, cmd, sub, data))?;
+    for _ in 0..4 {
+        let resp = b.read()?;
+        if resp.first() == Some(&cmd) {
+            return Ok(resp);
+        }
+    }
+    bail!("no response to {cmd:02x}:{sub:02x}")
+}
+
+fn flash_read(b: &impl Bulk, addr: u32) -> Result<Vec<u8>> {
+    let (c, s, d) = p::usb_read_request(addr);
+    let reply = send(b, c, s, &d)?;
+    p::usb_read_data(&reply, addr).map(<[u8]>::to_vec).ok_or_else(|| anyhow!("short flash reply at {addr:#x}"))
+}
+
+/// User calibration if a marked block exists, else factory, else defaults.
+fn stick_calibration(b: &impl Bulk) -> [StickCalibration; 2] {
+    std::array::from_fn(|i| {
+        for &addr in p::USER_STICK_CAL[i] {
+            if let Ok(block) = flash_read(b, addr)
+                && let Some(c) = p::parse_user_stick_cal(&block)
+            {
+                return c;
+            }
+        }
+        match flash_read(b, p::FACTORY_STICK_CAL[i]) {
+            Ok(d) => StickCalibration::parse(&d),
+            Err(e) => {
+                log::warn!("usb stick {i} calibration read failed, using defaults: {e:#}");
+                StickCalibration::default()
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn instance_ids() {
+        assert_eq!(
+            instance_id(r"\\?\hid#vid_057e&pid_2069&mi_00#8&abc&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"),
+            r"HID\VID_057E&PID_2069&MI_00\8&ABC&0&0000"
+        );
+    }
+
+    /// Our USB/IP emulator's bulk handler, playing the controller.
+    struct Emulated(RefCell<Vec<u8>>);
+    impl Bulk for Emulated {
+        fn write(&self, data: &[u8]) -> Result<()> {
+            *self.0.borrow_mut() = crate::output::usbip::bulk_reply(data);
+            Ok(())
+        }
+        fn read(&self) -> Result<Vec<u8>> {
+            Ok(self.0.borrow().clone())
+        }
+    }
+
+    #[test]
+    fn calibration_falls_back_to_factory() {
+        // The emulator has no user calibration (no b2 a1 marker) and a centered factory block.
+        let cal = stick_calibration(&Emulated(RefCell::default()));
+        let centre = cal.map(|c| c.apply((2048, 2048), 0.0));
+        assert_eq!(centre, [(0.0, 0.0), (0.0, 0.0)]);
+    }
+
+    #[test]
+    fn flash_read_uses_block_offsets() {
+        let e = Emulated(RefCell::default());
+        assert_eq!(&flash_read(&e, 0x13000).unwrap()[2..12], b"NX2EMU-1-1");
+        assert_eq!(&flash_read(&e, 0x13002).unwrap()[..10], b"NX2EMU-1-1");
+    }
+
+    /// Exercises the real SetupAPI / hidapi enumeration on this machine.
+    #[test]
+    fn device_lookup_runs() {
+        let api = HidApi::new().unwrap();
+        let found = find(&api);
+        let cmd = found.as_ref().map(|f| WinUsb::open(&f.instance).map(drop).map_err(|e| format!("{e:#}")));
+        println!("hid: {:?}, winusb: {cmd:?}", found.map(|f| f.instance));
+    }
+}

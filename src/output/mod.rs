@@ -1,0 +1,76 @@
+//! Virtual controller outputs: Xbox One / DualShock 4 / DualSense via WinUHid,
+//! and a native Switch 2 Pro Controller via USB/IP.
+
+pub(crate) mod usbip;
+mod winuhid;
+
+use anyhow::Result;
+
+pub use usbip::usbip_installed;
+pub use winuhid::driver_version as winuhid_version;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputMode {
+    Native,
+    Xbox,
+    DualShock4,
+    DualSense,
+}
+
+impl OutputMode {
+    pub const ALL: [OutputMode; 4] = [Self::Native, Self::Xbox, Self::DualShock4, Self::DualSense];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "Native",
+            Self::Xbox => "Xbox",
+            Self::DualShock4 => "DualShock 4",
+            Self::DualSense => "DualSense",
+        }
+    }
+
+    pub fn device_name(self) -> &'static str {
+        match self {
+            Self::Native => "Switch 2 Pro (USB/IP)",
+            Self::Xbox => "Xbox One (WinUHid)",
+            Self::DualShock4 => "DualShock 4 (WinUHid)",
+            Self::DualSense => "DualSense (WinUHid)",
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        Self::ALL.iter().position(|m| *m == self).unwrap() as u8
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        Self::ALL.get(v as usize).copied().unwrap_or(Self::Xbox)
+    }
+}
+
+/// One frame of controller state handed to a virtual device.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PadInput {
+    /// Switch button bits (see `protocol::buttons`).
+    pub buttons: u32,
+    /// Calibrated sticks, -1..1, up-positive.
+    pub left: (f32, f32),
+    pub right: (f32, f32),
+    /// Motion in report 0x05 units: ±8 g and ±2000 °/s full scale.
+    pub accel: [i16; 3],
+    pub gyro: [i16; 3],
+    /// Xbox only: true = positional (Switch B → Xbox A), false = match labels.
+    pub positional: bool,
+}
+
+pub trait VirtualPad: Send {
+    fn update(&mut self, input: &PadInput) -> Result<()>;
+}
+
+pub fn create(mode: OutputMode) -> Result<Box<dyn VirtualPad>> {
+    Ok(match mode {
+        OutputMode::Native => Box::new(usbip::NativePad::plug_in()?),
+        OutputMode::Xbox => Box::new(winuhid::XboxPad::plug_in()?),
+        OutputMode::DualShock4 => Box::new(winuhid::PsPad::dualshock4()?),
+        OutputMode::DualSense => Box::new(winuhid::PsPad::dualsense()?),
+    })
+}
