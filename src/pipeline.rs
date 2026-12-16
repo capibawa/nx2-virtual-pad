@@ -339,5 +339,4 @@ mod tests {
         assert!(!Slot::Right.fits_with(&[Slot::Pro]));
         assert!(Slot::Pro.fits_with(&[]));
     }
-
 }
