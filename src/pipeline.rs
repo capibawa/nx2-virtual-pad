@@ -3,7 +3,7 @@
 
 use crate::output::{self, OutputMode, PadInput, VirtualPad};
 use crate::protocol::{self as p, InputReport, StickCalibration, buttons as b};
-use crate::state::{Connected, Shared, Status};
+use crate::state::{Connected, Shared, Status, Tone};
 
 const STICK_DEADZONE: f32 = 0.03;
 
@@ -279,9 +279,9 @@ impl PadSlot {
         match output::create(want) {
             Ok(p) => {
                 self.pad = Some(p);
-                shared.log(format!("Virtual {} plugged in", want.device_name()));
+                log::info!("Virtual {} plugged in", want.device_name());
             }
-            Err(e) => shared.log(format!("{} unavailable: {e:#}", want.device_name())),
+            Err(e) => shared.notice(Tone::Warning, format!("{} unavailable: {e:#}", want.device_name())),
         }
         let active = self.pad.as_ref().map(|_| want);
         shared.with(|i| i.active_pad = active);

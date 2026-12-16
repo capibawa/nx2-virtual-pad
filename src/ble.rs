@@ -3,7 +3,7 @@
 
 use crate::pipeline::{Feed, Slot};
 use crate::protocol::{self as p, InputReport, StickCalibration};
-use crate::state::{Claim, Shared, Status};
+use crate::state::{Claim, Shared, Status, Tone};
 use anyhow::{Context, Result, anyhow, bail};
 use btleplug::api::{
     Central, CentralEvent, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
@@ -26,7 +26,7 @@ pub fn spawn(shared: Shared) {
                 loop {
                     if let Err(e) = run(&shared).await {
                         shared.set_idle_status(Status::Error(format!("{e:#}")));
-                        shared.log(format!("Error: {e:#}"));
+                        log::error!("{e:#}");
                     }
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 }
@@ -68,17 +68,17 @@ impl Drop for Running {
 async fn run(shared: &Shared) -> Result<()> {
     shared.set_idle_status(Status::Starting);
     let host_mac = host_bluetooth_mac().context("reading local Bluetooth adapter address (is Bluetooth on?)")?;
-    shared.log(format!("Local adapter {}", fmt_mac(host_mac)));
+    log::info!("Local adapter {}", fmt_mac(host_mac));
 
     let manager = Manager::new().await?;
     let adapter = manager.adapters().await?.into_iter().next().ok_or_else(|| anyhow!("no Bluetooth adapter"))?;
     let mut events = adapter.events().await?;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
-    let mut logged_once = HashSet::new();
-    let mut log_once = |key: (PeripheralId, &'static str), msg: String| {
-        if logged_once.insert(key) {
-            shared.log(msg);
+    let mut warned = HashSet::new();
+    let mut warn_once = |key: (PeripheralId, &'static str), msg: String| {
+        if warned.insert(key) {
+            shared.notice(Tone::Warning, msg);
         }
     };
 
@@ -107,7 +107,7 @@ async fn run(shared: &Shared) -> Result<()> {
         }
         if running.is_empty() && want_scan {
             if !idle_shown && shared.set_idle_status(Status::Scanning) {
-                shared.log("Scanning for controllers");
+                log::info!("Scanning for controllers");
                 idle_shown = true;
             }
         } else {
@@ -123,18 +123,18 @@ async fn run(shared: &Shared) -> Result<()> {
                         continue;
                     }
                     let Some(slot) = Slot::of(adv.product_id) else {
-                        log_once((id, "pid"), format!("Found {} — not supported yet", p::product_name(adv.product_id)));
+                        warn_once((id, "pid"), format!("{} isn't supported yet.", p::product_name(adv.product_id)));
                         continue;
                     };
                     if !slot.fits_with(&slots) {
-                        log_once((id, "fit"), format!("Found {} — can't join the connected controller", slot.name()));
+                        warn_once((id, "fit"), format!("{} can't join the controller that's already connected.", slot.name()));
                         continue;
                     }
                     let pairing = match adv.reconnect_mac {
                         0 => true,
                         m if m == host_mac => false,
                         m => {
-                            log_once((id, "host"), format!("{} is bonded to another host ({}); hold SYNC to re-pair", slot.name(), fmt_mac(m)));
+                            warn_once((id, "host"), format!("{} is paired with another device ({}). Hold SYNC to pair it with this PC.", slot.name(), fmt_mac(m)));
                             continue;
                         }
                     };
@@ -143,11 +143,11 @@ async fn run(shared: &Shared) -> Result<()> {
                         let Some(c) = shared.try_claim_ble() else { continue };
                         claim = Some(c);
                     }
-                    shared.log(format!("Found {}{}", slot.name(), if pairing { " in pairing mode" } else { "" }));
+                    log::info!("Found {}{}", slot.name(), if pairing { " in pairing mode" } else { "" });
                     let peripheral = match adapter.peripheral(&id).await {
                         Ok(p) => p,
                         Err(e) => {
-                            shared.log(format!("{}: {e}", slot.name()));
+                            log::warn!("{}: {e}", slot.name());
                             if running.is_empty() {
                                 claim = None;
                             }
@@ -178,7 +178,7 @@ async fn run(shared: &Shared) -> Result<()> {
             Some(ev) = rx.recv() => match ev {
                 Event::Ready(slot, cal) => {
                     feed.get_or_insert_with(|| Feed::new(shared, false)).attach(shared, slot, cal);
-                    shared.log(format!("{} connected over Bluetooth", slot.name()));
+                    log::info!("{} connected over Bluetooth", slot.name());
                 }
                 Event::Report(slot, r) => {
                     if let Some(f) = feed.as_mut() {
@@ -186,7 +186,7 @@ async fn run(shared: &Shared) -> Result<()> {
                     }
                 }
                 Event::Ended(slot, e) => {
-                    shared.log(format!("{}: Bluetooth session ended: {e:#}", slot.name()));
+                    log::info!("{}: Bluetooth session ended: {e:#}", slot.name());
                     running.retain(|r| r.slot != slot);
                     if let Some(f) = feed.as_mut() {
                         f.detach(shared, slot);
@@ -240,7 +240,7 @@ impl Session {
             if show_status {
                 shared.set_status(Status::Connecting(format!("{}: {s}", slot.name())));
             } else {
-                shared.log(format!("{}: {s}…", slot.name()));
+                log::info!("{}: {s}…", slot.name());
             }
         };
         step("connecting");
@@ -297,7 +297,7 @@ impl Session {
             Ok(info) if info.len() >= 22 => {
                 let serial = String::from_utf8_lossy(&info[2..18]).trim_matches('\0').to_string();
                 let pid = u16::from_le_bytes([info[20], info[21]]);
-                shared.log(format!("{} serial {serial}", p::product_name(pid)));
+                log::info!("{} serial {serial}", p::product_name(pid));
             }
             Ok(_) => {}
             Err(e) => log::warn!("controller info read failed: {e:#}"),
@@ -322,7 +322,7 @@ impl Session {
             for (c, s, data) in p::ble_pairing(host_mac) {
                 cmd.send(c, s, &data).await.with_context(|| format!("pairing step {c:02x}:{s:02x}"))?;
             }
-            shared.log(format!("{} paired — next time just press any button to reconnect", slot.name()));
+            shared.notice(Tone::Info, format!("{} paired. Next time, just press any button to reconnect.", slot.name()));
         }
 
         peripheral.subscribe(&input_char).await.context("subscribing to input reports")?;

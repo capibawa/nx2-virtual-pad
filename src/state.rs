@@ -3,7 +3,6 @@
 use crate::output::OutputMode;
 use crate::pipeline::Slot;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -25,11 +24,26 @@ pub struct Connected {
     pub battery_volts: f32,
 }
 
+const INFO_NOTICE_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tone {
+    Info,
+    Warning,
+}
+
+/// A message the window shows until it is dismissed or replaced.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notice {
+    pub tone: Tone,
+    pub text: String,
+}
+
 #[derive(Default)]
 pub struct Inner {
     pub status: Status,
     pub controllers: Vec<Connected>,
-    pub log: VecDeque<String>,
+    pub notice: Option<Notice>,
     /// Mode of the virtual device currently plugged in, if any.
     pub active_pad: Option<OutputMode>,
     /// WinUHid driver interface version; `None` if not installed.
@@ -133,15 +147,26 @@ impl Shared {
         self.with(|i| i.status = s);
     }
 
-    pub fn log(&self, msg: impl Into<String>) {
-        let msg = msg.into();
-        log::info!("{msg}");
-        self.with(|i| {
-            i.log.push_back(msg);
-            while i.log.len() > 8 {
-                i.log.pop_front();
-            }
-        });
+    /// For things the user should know that the rest of the window doesn't show.
+    /// Warnings stay until dismissed; info clears itself after a few seconds.
+    pub fn notice(&self, tone: Tone, text: impl Into<String>) {
+        let notice = Notice { tone, text: text.into() };
+        match tone {
+            Tone::Info => log::info!("{}", notice.text),
+            Tone::Warning => log::warn!("{}", notice.text),
+        }
+        self.with(|i| i.notice = Some(notice.clone()));
+        if tone == Tone::Info {
+            let shared = self.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(INFO_NOTICE_TIME);
+                shared.with(|i| {
+                    if i.notice.as_ref() == Some(&notice) {
+                        i.notice = None;
+                    }
+                });
+            });
+        }
     }
 
     /// BLE may only start a session if nobody holds one and no cable is waiting.

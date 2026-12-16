@@ -7,7 +7,7 @@ mod winusb;
 use crate::hidhide;
 use crate::pipeline::{Feed, Slot};
 use crate::protocol::{self as p, InputReport, StickCalibration};
-use crate::state::{Shared, Status};
+use crate::state::{Shared, Status, Tone};
 use anyhow::{Result, anyhow, bail};
 use hidapi::{HidApi, HidDevice};
 use std::ffi::CString;
@@ -25,7 +25,7 @@ pub fn spawn(shared: Shared) {
             let mut api = match HidApi::new() {
                 Ok(a) => a,
                 Err(e) => {
-                    shared.log(format!("Wired USB unavailable: {e}"));
+                    shared.notice(Tone::Warning, format!("Wired USB unavailable: {e}"));
                     return;
                 }
             };
@@ -40,7 +40,7 @@ pub fn spawn(shared: Shared) {
                 if let Some(dev) = found.filter(|f| failed.as_ref() != Some(&f.path))
                     && let Err(end) = session(&api, &dev, &shared)
                 {
-                    shared.log(format!("Wired session ended: {:#}", end.error));
+                    log::info!("Wired session ended: {:#}", end.error);
                     if !end.got_input {
                         failed = Some(dev.path);
                     }
@@ -88,13 +88,13 @@ fn session(api: &HidApi, found: &Found, shared: &Shared) -> Result<(), SessionEn
     // after the virtual pad and the HidHide state below are gone.
     let _claim = shared.claim_usb();
     shared.set_status(Status::Connecting("Wired: initializing".into()));
-    shared.log("Wired Pro Controller 2 found");
+    log::info!("Wired Pro Controller 2 found");
     let dev = api.open_path(&found.path).map_err(|e| end(anyhow!("opening HID device: {e}"), false))?;
 
     let mut chan = match WinUsb::open(&found.instance) {
         Ok(w) => Channel::WinUsb(w),
         Err(e) => {
-            shared.log(format!("WinUSB command interface unavailable ({e:#}); using HID output reports"));
+            log::warn!("WinUSB command interface unavailable ({e:#}); using HID output reports");
             Channel::Hid
         }
     };
@@ -107,7 +107,7 @@ fn session(api: &HidApi, found: &Found, shared: &Shared) -> Result<(), SessionEn
     let mut feed = Feed::new(shared, true);
     feed.attach(shared, Slot::Pro, cal);
     shared.set_status(Status::Connected(format!("{} (USB)", Slot::Pro.name())));
-    shared.log(format!("Connected over USB ({})", chan.name()));
+    log::info!("Connected over USB ({})", chan.name());
 
     let mut cloak = Cloak { instance: found.instance.clone(), failed: false };
     let result = read_loop(&dev, &mut chan, &mut feed, &mut cloak, shared);
@@ -155,7 +155,7 @@ fn read_loop(
             last_init = Instant::now();
             chan.startup(dev);
             if retries == 3 {
-                shared.log("Controller stayed in basic mode: buttons and sticks work, no motion");
+                shared.notice(Tone::Warning, "The wired controller stayed in basic mode: buttons and sticks work, but motion doesn't.");
             }
         }
         feed.report(shared, Slot::Pro, &r);
@@ -176,18 +176,15 @@ impl Cloak {
         }
         let r = if want { hidhide::hide(&self.instance) } else { hidhide::unhide() };
         match r {
-            Ok(()) => shared.log(if want {
-                "Real controller hidden from other apps (HidHide)"
-            } else {
-                "Real controller visible to other apps again"
-            }),
+            Ok(()) if want => log::info!("Real controller hidden from other apps (HidHide)"),
+            Ok(()) => log::info!("Real controller visible to other apps again"),
             Err(e) if want => {
                 self.failed = true;
                 if shared.read(|i| i.hidhide_installed) {
-                    shared.log(format!("Couldn't hide the real controller: {e:#}"));
+                    shared.notice(Tone::Warning, format!("Couldn't hide the real controller: {e:#}"));
                 }
             }
-            Err(e) => shared.log(format!("Couldn't unhide the real controller: {e:#}")),
+            Err(e) => shared.notice(Tone::Warning, format!("Couldn't unhide the real controller: {e:#}")),
         }
         let hidden = hidhide::is_hidden();
         shared.with(|i| i.real_hidden = hidden);

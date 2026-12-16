@@ -8,25 +8,37 @@ mod protocol;
 mod state;
 mod usb;
 
-use gpui::{
-    App, Bounds, Context, Div, FontWeight, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, rgb, size,
-};
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
+use gpui::{
+    App, Bounds, Context, Div, FontWeight, SharedString, Stateful, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, relative, rgb, rgba, size,
+};
 use output::OutputMode;
-use state::{Connected, Shared, Status};
+use pipeline::Slot;
+use state::{Connected, Notice, Shared, Status, Tone};
 
 const BG: u32 = 0x17181c;
-const INSET: u32 = 0x222429;
+const GROUP: u32 = 0x222429;
 const BORDER: u32 = 0x31343c;
 const TEXT: u32 = 0xeceef2;
 const MUTED: u32 = 0x8b8f9a;
 const FAINT: u32 = 0x5c606b;
 const ACCENT: u32 = 0xe4896e;
+const NINTENDO_RED: u32 = 0xe60012;
 const OK: u32 = 0x6cc28a;
 const WARN: u32 = 0xe0b25c;
 const ERR: u32 = 0xe06c6c;
+
+/// Window padding; toasts keep the same distance from the edges.
+const PAGE: f32 = 20.;
+/// Horizontal padding inside every row.
+const ROW_X: f32 = 12.;
+/// Corner radius of groups, tiles and toasts.
+const RADIUS: f32 = 8.;
+/// The output picker's segments sit this far inside its track, with matching corners.
+const SEGMENT_INSET: f32 = 3.;
+const SEGMENT_RADIUS: f32 = RADIUS - SEGMENT_INSET;
 
 struct MainView {
     shared: Shared,
@@ -35,7 +47,7 @@ struct MainView {
 /// One consistent copy of the shared state per frame.
 struct Snapshot {
     status: Status,
-    last_log: Option<String>,
+    notice: Option<Notice>,
     active: Option<OutputMode>,
     winuhid: bool,
     usbip: bool,
@@ -60,27 +72,25 @@ impl MainView {
     }
 
     fn controllers(&self, s: &Snapshot) -> Div {
-        let list = div().flex().flex_col().gap_1();
         if s.controllers.is_empty() {
-            let (text, color) = match &s.status {
-                Status::Connecting(step) => (format!("{step}…"), TEXT),
-                Status::Error(e) => (e.clone(), ERR),
-                _ => ("Hold SYNC on a controller, or plug in a Pro Controller.".into(), MUTED),
+            let (title, detail) = match &s.status {
+                Status::Starting => ("Starting…".into(), "Looking for the Bluetooth adapter.".into()),
+                Status::Connecting(step) => ("Connecting…".into(), step.clone().into()),
+                _ => (
+                    "No Controller Connected".into(),
+                    "Hold the SYNC button on the controller you'd like to pair, or plug in a Pro Controller with a USB cable."
+                        .into(),
+                ),
             };
-            return list.child(div().text_color(rgb(color)).child(text));
+            return group().child(empty_state(title, detail));
         }
-        let list = list.children(s.controllers.iter().map(|c| {
-            div()
-                .flex()
-                .justify_between()
-                .child(format!("{} · {}", c.slot.name(), if c.wired { "USB" } else { "Bluetooth" }))
-                .child(battery(c.battery_volts))
-        }));
+        let active = s.active.is_some();
+        let rows = group().children(s.controllers.iter().enumerate().map(|(i, c)| controller_row(c, active).when(i > 0, separator)));
         match s.controllers.as_slice() {
-            [c] if let Some(partner) = c.slot.partner() => list.child(
-                div().text_xs().text_color(rgb(FAINT)).child(format!("Sideways · hold SYNC on the {} to combine", partner.name())),
+            [c] if let Some(partner) = c.slot.partner() => rows.child(
+                caption_row(format!("Held sideways. Hold SYNC on the {} to use them as a pair.", partner.name())),
             ),
-            _ => list,
+            _ => rows,
         }
     }
 
@@ -89,7 +99,7 @@ impl MainView {
         let mode = settings.mode();
         let ready = |m| if m == OutputMode::Native { s.usbip } else { s.winuhid };
 
-        let modes = div().flex().p(px(3.)).rounded_lg().bg(rgb(INSET)).children(OutputMode::ALL.map(|m| {
+        let modes = div().flex().p(px(SEGMENT_INSET)).rounded(px(RADIUS)).bg(rgb(BG)).children(OutputMode::ALL.map(|m| {
             let selected = m == mode;
             div()
                 .id(("mode", m.to_u8() as usize))
@@ -97,10 +107,11 @@ impl MainView {
                 .flex()
                 .justify_center()
                 .py_1()
-                .rounded_md()
+                .rounded(px(SEGMENT_RADIUS))
                 .cursor_pointer()
                 .text_color(rgb(if selected { TEXT } else if ready(m) { MUTED } else { FAINT }))
                 .when(selected, |d| d.bg(rgb(BORDER)).font_weight(FontWeight::SEMIBOLD))
+                .when(!selected, |d| d.hover(|d| d.text_color(rgb(TEXT))))
                 .child(m.label())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.shared.settings.set_mode(m);
@@ -118,6 +129,7 @@ impl MainView {
                     .id("get-driver")
                     .text_color(rgb(ACCENT))
                     .cursor_pointer()
+                    .hover(|d| d.underline())
                     .child("Get it ↗")
                     .on_click(cx.listener(move |_, _, _, cx| cx.open_url(url))),
             )
@@ -127,26 +139,30 @@ impl MainView {
             line(FAINT, "Plugs in when a controller connects".into()).text_color(rgb(MUTED))
         };
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(modes)
-            .child(state)
+        group()
+            .child(div().px(px(ROW_X)).py_2().child(modes))
+            .child(row().child(state.flex_1()).map(separator))
             .when(mode == OutputMode::Xbox, |d| {
-                d.child(checkbox("positional", "Face buttons by position (B acts as Xbox A)", settings.positional()).on_click(
+                d.child(
+                    toggle_row("positional", "Face buttons by position", "Switch B acts as Xbox A", settings.positional())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.shared.settings.toggle_positional();
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(s.hidhide, |d| {
+                let detail = if s.hidden {
+                    "Hidden now: games only see the virtual controller"
+                } else {
+                    "Applies while a Pro Controller is plugged in"
+                };
+                d.child(toggle_row("hide", "Hide the wired controller from games", detail, settings.hide_real()).on_click(
                     cx.listener(|this, _, _, cx| {
-                        this.shared.settings.toggle_positional();
+                        this.shared.settings.toggle_hide_real();
                         cx.notify();
                     }),
                 ))
-            })
-            .when(s.hidhide, |d| {
-                let label = if s.hidden { "Hide wired controller from games (hidden)" } else { "Hide wired controller from games" };
-                d.child(checkbox("hide", label, settings.hide_real()).on_click(cx.listener(|this, _, _, cx| {
-                    this.shared.settings.toggle_hide_real();
-                    cx.notify();
-                })))
             })
     }
 }
@@ -155,7 +171,7 @@ impl Render for MainView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.shared.read(|i| Snapshot {
             status: i.status.clone(),
-            last_log: i.log.back().cloned(),
+            notice: i.notice.clone(),
             active: i.active_pad,
             winuhid: i.winuhid_version.is_some(),
             usbip: i.usbip_installed,
@@ -163,35 +179,52 @@ impl Render for MainView {
             hidden: i.real_hidden,
             controllers: i.controllers.clone(),
         });
-        let (status, color) = match &s.status {
-            Status::Starting => ("Starting", FAINT),
-            Status::Scanning => ("Searching", ACCENT),
-            Status::Connecting(_) => ("Connecting", WARN),
-            Status::Connected(_) => ("Connected", OK),
-            Status::Error(_) => ("Error", ERR),
+
+        let error = match &s.status {
+            Status::Error(e) => Some(e.clone()),
+            _ => None,
         };
 
+        // Toasts float over the bottom edge so the window never changes size.
+        let toasts = div()
+            .absolute()
+            .bottom(px(PAGE))
+            .left(px(PAGE))
+            .right(px(PAGE))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when_some(error, |d, e| d.child(toast(ERR, e)))
+            .when_some(s.notice.clone(), |d, n| {
+                let color = match n.tone {
+                    Tone::Info => OK,
+                    Tone::Warning => WARN,
+                };
+                let dismiss = div()
+                    .id("dismiss")
+                    .px_1()
+                    .text_base()
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .hover(|d| d.text_color(rgb(TEXT)))
+                    .child("×")
+                    .on_click(cx.listener(|this, _, _, _| this.shared.with(|i| i.notice = None)));
+                d.child(toast(color, n.text).child(dismiss))
+            });
+
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
-            .gap_5()
-            .p_5()
+            .gap_4()
+            .p(px(PAGE))
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .text_sm()
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("NX2 Virtual Pad"))
-                    .child(line(color, status.into()).text_color(rgb(MUTED))),
-            )
-            .child(section("Controller", self.controllers(&s)))
+            .child(section("Controllers", self.controllers(&s)))
             .child(section("Output", self.output(&s, cx)))
-            .child(div().flex_1())
-            .when_some(s.last_log, |d, l| d.child(div().text_xs().text_color(rgb(FAINT)).child(l)))
+            .child(toasts)
     }
 }
 
@@ -199,9 +232,122 @@ fn section(title: &'static str, body: Div) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap_2()
-        .child(div().text_xs().text_color(rgb(FAINT)).font_weight(FontWeight::SEMIBOLD).child(title.to_uppercase()))
+        .gap_1p5()
+        // Lines up with the text inside the group: its border plus the row inset.
+        .child(div().px(px(1. + ROW_X)).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child(title))
         .child(body)
+}
+
+/// A rounded box of rows, like a settings pane.
+fn group() -> Div {
+    div().flex().flex_col().rounded(px(RADIUS)).border_1().border_color(rgb(BORDER)).bg(rgb(GROUP)).overflow_hidden()
+}
+
+/// One row of a group.
+fn row() -> Div {
+    div().flex().items_center().gap_3().px(px(ROW_X)).py_2()
+}
+
+fn separator(d: Div) -> Div {
+    d.border_t_1().border_color(rgb(BORDER))
+}
+
+fn empty_state(title: SharedString, detail: SharedString) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_1()
+        .px_6()
+        .py_5()
+        .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(title))
+        .child(div().text_xs().text_color(rgb(MUTED)).text_center().child(detail))
+}
+
+fn controller_row(c: &Connected, active: bool) -> Div {
+    let badge = match c.slot {
+        Slot::Pro => "PRO",
+        Slot::Left => "L",
+        Slot::Right => "R",
+    };
+    // Red while it drives a virtual pad, as the output is what games see.
+    let tile = div()
+        .size(px(30.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(RADIUS))
+        .bg(rgb(if active { NINTENDO_RED } else { FAINT }))
+        .text_color(rgb(TEXT))
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .child(badge);
+    let via = if c.wired { "USB" } else { "Bluetooth" };
+    row()
+        .child(tile)
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .child(c.slot.name())
+                .child(div().text_xs().text_color(rgb(MUTED)).child(format!("Connected · {via}"))),
+        )
+        .child(battery(c.battery_volts))
+}
+
+fn caption_row(text: String) -> Div {
+    separator(row().text_xs().text_color(rgb(MUTED)).child(text))
+}
+
+fn toggle_row(id: &'static str, label: &'static str, detail: &'static str, on: bool) -> Stateful<Div> {
+    let knob = div().size(px(12.)).rounded_full().bg(rgb(TEXT));
+    let switch = div()
+        .w(px(28.))
+        .h(px(16.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .p(px(2.))
+        .rounded_full()
+        .bg(rgb(if on { ACCENT } else { BORDER }))
+        .when(on, |d| d.justify_end())
+        .child(knob);
+    separator(row())
+        .id(id)
+        .cursor_pointer()
+        .hover(|d| d.bg(rgba(0xffffff08)))
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .child(label)
+                .child(div().text_xs().text_color(rgb(MUTED)).child(detail)),
+        )
+        .child(switch)
+}
+
+/// A floating message; `color` tints the dot, border and background.
+fn toast(color: u32, text: String) -> Div {
+    // Opaque, since it covers content.
+    line(color, text)
+        .px(px(ROW_X))
+        .py_2()
+        .rounded(px(RADIUS))
+        .border_1()
+        .border_color(rgb(mix(GROUP, color, 0.4)))
+        .bg(rgb(mix(GROUP, color, 0.12)))
+        .shadow_lg()
+}
+
+/// `a` blended toward `b` by `t`, per RGB channel.
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    [16, 8, 0].into_iter().fold(0, |acc, shift| {
+        let (x, y) = (((a >> shift) & 0xff) as f32, ((b >> shift) & 0xff) as f32);
+        acc | ((x + (y - x) * t).round() as u32) << shift
+    })
 }
 
 /// A status dot followed by text.
@@ -210,32 +356,28 @@ fn line(color: u32, text: String) -> Div {
         .flex()
         .items_center()
         .gap_2()
-        .child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(color)))
-        .child(div().flex_1().child(text))
+        .child(div().size(px(8.)).flex_none().rounded_full().bg(rgb(color)))
+        .child(div().flex_1().min_w_0().child(text))
 }
 
 fn battery(volts: f32) -> Div {
-    let d = div().text_color(rgb(MUTED));
+    let d = div().flex().items_center().gap_1p5().text_xs();
     if volts < 2.5 {
         return d; // not reported yet
     }
     // Rough Li-ion curve; the controller only reports voltage.
     let frac = ((volts - 3.3) / (4.1 - 3.3)).clamp(0.0, 1.0);
-    d.when(frac < 0.15, |d| d.text_color(rgb(ERR))).child(format!("{:.0}%", frac * 100.))
-}
-
-fn checkbox(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
-    let tick = div()
-        .size(px(14.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_sm()
+    let color = rgb(if frac < 0.15 { ERR } else { MUTED });
+    // Outer radius = inner radius + border + padding, so the corners stay concentric.
+    let gauge = div()
+        .w(px(20.))
+        .h(px(10.))
+        .p(px(1.))
+        .rounded(px(3.))
         .border_1()
-        .border_color(rgb(if on { ACCENT } else { FAINT }))
-        .when(on, |d| d.bg(rgb(ACCENT)).text_color(rgb(BG)).text_xs().child("✓"));
-    div().id(id).flex().items_center().gap_2().cursor_pointer().text_color(rgb(MUTED)).child(tick).child(label)
+        .border_color(color)
+        .child(div().h_full().w(relative(frac)).rounded(px(1.)).bg(color));
+    d.text_color(color).child(format!("{:.0}%", frac * 100.)).child(gauge)
 }
 
 fn detect_drivers(shared: &Shared) {
@@ -246,7 +388,7 @@ fn detect_drivers(shared: &Shared) {
         i.hidhide_installed = hidhide;
     });
     if let Some(id) = hidhide::release_leftover() {
-        shared.log(format!("Unhid {id}, left hidden by a previous run"));
+        log::info!("Unhid {id}, left hidden by a previous run");
     }
 }
 
@@ -266,11 +408,13 @@ fn main() {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(460.), px(380.)), cx);
+        // Fits the tallest usual content: a Joy-Con pair with every output setting shown.
+        let bounds = Bounds::centered(None, size(px(460.), px(440.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions { title: Some("NX2 Virtual Pad".into()), ..Default::default() }),
+                is_resizable: false,
                 ..Default::default()
             },
             move |_, cx| cx.new(|cx| MainView::new(shared, changes, cx)),
