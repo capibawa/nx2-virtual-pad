@@ -68,6 +68,12 @@ struct Shared {
     client: Mutex<Option<TcpStream>>,
 }
 
+impl Shared {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { input: Mutex::default(), running: AtomicBool::new(true), client: Mutex::default() })
+    }
+}
+
 pub struct NativePad {
     shared: Arc<Shared>,
     /// Resolves to the vhci port usbip-win2 attached us to, for an exact detach.
@@ -82,11 +88,7 @@ impl NativePad {
         detach_ours();
         let listener = bind_with_retry().with_context(|| format!("binding USB/IP server on {HOST}:{PORT}"))?;
         listener.set_nonblocking(true)?;
-        let shared = Arc::new(Shared {
-            input: Mutex::new(PadInput::default()),
-            running: AtomicBool::new(true),
-            client: Mutex::new(None),
-        });
+        let shared = Shared::new();
         let s = shared.clone();
         thread::Builder::new().name("usbip".into()).spawn(move || serve(listener, s))?;
         let attach = thread::Builder::new().name("usbip-attach".into()).spawn(attach)?;
@@ -96,15 +98,13 @@ impl NativePad {
 
 /// The previous mode's server may still be releasing the port.
 fn bind_with_retry() -> std::io::Result<TcpListener> {
-    let mut last = TcpListener::bind((HOST, PORT));
     for _ in 0..10 {
-        if last.is_ok() {
-            break;
+        if let Ok(l) = TcpListener::bind((HOST, PORT)) {
+            return Ok(l);
         }
         thread::sleep(Duration::from_millis(100));
-        last = TcpListener::bind((HOST, PORT));
     }
-    last
+    TcpListener::bind((HOST, PORT))
 }
 
 /// Runs `usbip attach`; `--terse` makes it print just the port number.
@@ -581,11 +581,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
-        let shared = Arc::new(Shared {
-            input: Mutex::new(PadInput::default()),
-            running: AtomicBool::new(true),
-            client: Mutex::new(None),
-        });
+        let shared = Shared::new();
         let s = shared.clone();
         thread::spawn(move || serve(listener, s));
 
