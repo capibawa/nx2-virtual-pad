@@ -76,7 +76,7 @@ pub type Step = (u8, u8, Vec<u8>);
 const FEATURES_PRO: u8 = 0x2f;
 const FEATURES_JOYCON: u8 = 0x37;
 
-pub fn is_joycon(pid: u16) -> bool {
+fn is_joycon(pid: u16) -> bool {
     matches!(pid, JOYCON2_LEFT_PID | JOYCON2_RIGHT_PID)
 }
 
@@ -339,7 +339,13 @@ fn stick_xy(b: &[u8]) -> (u16, u16) {
     ((v & 0xfff) as u16, (v >> 12) as u16)
 }
 
-pub fn le_uint(b: &[u8]) -> u64 {
+/// Inverse of `stick_xy`.
+pub fn pack_xy(x: u16, y: u16) -> [u8; 3] {
+    let v = (x as u32 & 0xfff) | (y as u32 & 0xfff) << 12;
+    [v as u8, (v >> 8) as u8, (v >> 16) as u8]
+}
+
+fn le_uint(b: &[u8]) -> u64 {
     b.iter().rev().fold(0, |acc, &x| (acc << 8) | x as u64)
 }
 
@@ -425,6 +431,7 @@ mod tests {
         let r = InputReport::parse(&d).unwrap();
         assert_eq!(r.left_raw, (0x800, 0x7ff));
         assert_eq!((r.battery_volts, r.gyro[0]), (3.9, -5));
+        assert_eq!(pack_xy(0x800, 0x7ff), [0x00, 0xf8, 0x7f]);
     }
 
     #[test]

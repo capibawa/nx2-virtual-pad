@@ -174,9 +174,8 @@ fn input_report(i: &PadInput, counter: u32, timestamp_us: u32) -> [u8; REPORT_LE
 
 /// −1..1 per axis → two 12-bit values packed into 3 bytes.
 fn pack_stick((x, y): (f32, f32)) -> [u8; 3] {
-    let raw = |v: f32| ((v.clamp(-1.0, 1.0) + 1.0) * 2047.5).round() as u32;
-    let v = raw(x) | raw(y) << 12;
-    [v as u8, (v >> 8) as u8, (v >> 16) as u8]
+    let raw = |v: f32| ((v.clamp(-1.0, 1.0) + 1.0) * 2047.5).round() as u16;
+    p::pack_xy(raw(x), raw(y))
 }
 
 /// What a flash read of `addr` returns. Calibration matches `pack_stick`'s full range.
@@ -189,11 +188,7 @@ fn flash(addr: u32) -> [u8; 0x40] {
         }
         0x13080 | 0x130c0 => {
             block.fill(0xff);
-            let pair = |x: u32, y: u32| {
-                let v = x | y << 12;
-                [v as u8, (v >> 8) as u8, (v >> 16) as u8]
-            };
-            let cal = [pair(2048, 2048), pair(2047, 2047), pair(2048, 2048)].concat();
+            let cal = [p::pack_xy(2048, 2048), p::pack_xy(2047, 2047), p::pack_xy(2048, 2048)].concat();
             block[0x28..0x31].copy_from_slice(&cal);
         }
         // No user recalibration: erased.
