@@ -2,8 +2,9 @@
 
 use crate::output::OutputMode;
 use crate::pipeline::Slot;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -95,13 +96,15 @@ pub struct Shared {
     inner: Arc<Mutex<Inner>>,
     owner: Arc<(Mutex<Ownership>, Condvar)>,
     pub settings: Arc<Settings>,
-    /// Bumped on every state change so the UI redraws only when needed.
-    version: Arc<AtomicU64>,
+    /// Signals the UI after every state change.
+    changed: UnboundedSender<()>,
 }
 
 impl Shared {
-    pub fn new() -> Self {
-        Self {
+    /// The receiver yields once per state change; the UI redraws on it.
+    pub fn new() -> (Self, UnboundedReceiver<()>) {
+        let (changed, changes) = unbounded();
+        let shared = Self {
             inner: Arc::default(),
             owner: Arc::default(),
             settings: Arc::new(Settings {
@@ -109,24 +112,21 @@ impl Shared {
                 mode: AtomicU8::new(OutputMode::Xbox.to_u8()),
                 hide_real: AtomicBool::new(true),
             }),
-            version: Arc::default(),
-        }
+            changed,
+        };
+        (shared, changes)
     }
 
     /// Mutating access.
     pub fn with<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> R {
         let r = f(&mut self.inner.lock().unwrap());
-        self.version.fetch_add(1, Ordering::Relaxed);
+        self.changed.unbounded_send(()).ok(); // fails only once the UI is gone
         r
     }
 
     /// Read-only access; doesn't count as a change.
     pub fn read<R>(&self, f: impl FnOnce(&Inner) -> R) -> R {
         f(&self.inner.lock().unwrap())
-    }
-
-    pub fn version(&self) -> u64 {
-        self.version.load(Ordering::Relaxed)
     }
 
     pub fn set_status(&self, s: Status) {
@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn usb_preempts_and_excludes_ble() {
-        let s = Shared::new();
+        let (s, _changes) = Shared::new();
         let ble = s.try_claim_ble().expect("free at start");
         assert!(s.try_claim_ble().is_none());
 

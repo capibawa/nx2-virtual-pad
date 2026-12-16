@@ -12,9 +12,10 @@ use gpui::{
     App, Bounds, Context, Div, FontWeight, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
     prelude::*, px, rgb, size,
 };
+use futures::StreamExt;
+use futures::channel::mpsc::UnboundedReceiver;
 use output::OutputMode;
 use state::{Connected, Shared, Status};
-use std::time::Duration;
 
 const BG: u32 = 0x17181c;
 const INSET: u32 = 0x222429;
@@ -44,19 +45,13 @@ struct Snapshot {
 }
 
 impl MainView {
-    fn new(shared: Shared, cx: &mut Context<Self>) -> Self {
-        // Workers run on their own threads; redraw when they report a change.
-        let watched = shared.clone();
+    fn new(shared: Shared, mut changes: UnboundedReceiver<()>, cx: &mut Context<Self>) -> Self {
+        // Workers run on their own threads; redraw once per burst of changes.
         cx.spawn(async move |this, cx| {
-            let mut seen = u64::MAX;
-            loop {
-                cx.background_executor().timer(Duration::from_millis(50)).await;
-                let v = watched.version();
-                if v != seen {
-                    seen = v;
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
-                        break;
-                    }
+            while changes.next().await.is_some() {
+                while changes.try_recv().is_ok() {}
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
                 }
             }
         })
@@ -257,7 +252,7 @@ fn detect_drivers(shared: &Shared) {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let shared = Shared::new();
+    let (shared, changes) = Shared::new();
     detect_drivers(&shared);
     ble::spawn(shared.clone());
     usb::spawn(shared.clone());
@@ -278,7 +273,7 @@ fn main() {
                 titlebar: Some(TitlebarOptions { title: Some("NX2 Virtual Pad".into()), ..Default::default() }),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| MainView::new(shared, cx)),
+            move |_, cx| cx.new(|cx| MainView::new(shared, changes, cx)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);
