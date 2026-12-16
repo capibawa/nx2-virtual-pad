@@ -186,10 +186,11 @@ fn flash(addr: u32) -> [u8; 0x40] {
             block[2..2 + SERIAL.len()].copy_from_slice(SERIAL.as_bytes());
             block[0x14..0x16].copy_from_slice(&p::PRO_CONTROLLER2_PID.to_le_bytes());
         }
-        0x13080 | 0x130c0 => {
+        a if let Some(cal) = p::FACTORY_STICK_CAL.into_iter().find(|c| c - c % p::FLASH_BLOCK == a) => {
             block.fill(0xff);
-            let cal = [p::pack_xy(2048, 2048), p::pack_xy(2047, 2047), p::pack_xy(2048, 2048)].concat();
-            block[0x28..0x31].copy_from_slice(&cal);
+            let at = (cal % p::FLASH_BLOCK) as usize;
+            let data = [p::pack_xy(2048, 2048), p::pack_xy(2047, 2047), p::pack_xy(2048, 2048)].concat();
+            block[at..at + data.len()].copy_from_slice(&data);
         }
         // No user recalibration: erased.
         a if p::USER_STICK_CAL.iter().any(|list| list.contains(&a)) => block.fill(0xff),
