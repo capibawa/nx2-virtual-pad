@@ -16,7 +16,7 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -54,7 +54,7 @@ const REPORT_DESCRIPTOR: &[u8] = &[
     0xc0,
 ];
 
-/// One input report per 4 ms, like an interrupt endpoint polled at 250 Hz.
+/// Longest wait for new input before repeating the last; keeps reports at 250 Hz or more.
 const IN_INTERVAL: Duration = Duration::from_millis(4);
 
 pub fn usbip_installed() -> bool {
@@ -63,14 +63,27 @@ pub fn usbip_installed() -> bool {
 
 /// State shared by the pad (writer) and the server thread (reader).
 struct Shared {
-    input: Mutex<PadInput>,
+    /// The latest input and how many updates came before it.
+    input: Mutex<(PadInput, u64)>,
+    updated: Condvar,
     running: AtomicBool,
     client: Mutex<Option<TcpStream>>,
 }
 
 impl Shared {
     fn new() -> Arc<Self> {
-        Arc::new(Self { input: Mutex::default(), running: AtomicBool::new(true), client: Mutex::default() })
+        Arc::new(Self {
+            input: Mutex::default(),
+            updated: Condvar::new(),
+            running: AtomicBool::new(true),
+            client: Mutex::default(),
+        })
+    }
+
+    fn set_input(&self, i: &PadInput) {
+        let mut input = self.input.lock().unwrap();
+        *input = (*i, input.1 + 1);
+        self.updated.notify_all();
     }
 }
 
@@ -147,7 +160,7 @@ impl Drop for NativePad {
 
 impl VirtualPad for NativePad {
     fn update(&mut self, i: &PadInput, _positional: bool) -> Result<()> {
-        *self.shared.input.lock().unwrap() = *i;
+        self.shared.set_input(i);
         Ok(())
     }
 }
@@ -352,7 +365,8 @@ struct Connection<'a> {
     s: &'a Shared,
     pending_bulk: VecDeque<Vec<u8>>,
     started: Instant,
-    last_report: Instant,
+    /// Update count of the input last reported.
+    reported: u64,
     counter: u32,
 }
 
@@ -362,8 +376,7 @@ fn be32(b: &[u8], at: usize) -> u32 {
 
 impl<'a> Connection<'a> {
     fn new(s: &'a Shared) -> Self {
-        let now = Instant::now();
-        Self { s, pending_bulk: VecDeque::new(), started: now, last_report: now, counter: 0 }
+        Self { s, pending_bulk: VecDeque::new(), started: Instant::now(), reported: 0, counter: 0 }
     }
 
     /// Device list / import requests, then URB traffic once imported.
@@ -453,13 +466,13 @@ impl<'a> Connection<'a> {
         }
     }
 
+    /// Answers the host's poll as soon as new input arrives, rather than on a fixed tick.
     fn next_report(&mut self) -> [u8; REPORT_LEN] {
-        if let Some(wait) = IN_INTERVAL.checked_sub(self.last_report.elapsed()) {
-            thread::sleep(wait);
-        }
-        self.last_report = Instant::now();
+        let input = self.s.input.lock().unwrap();
+        let (input, _) = self.s.updated.wait_timeout_while(input, IN_INTERVAL, |i| i.1 == self.reported).unwrap();
+        let (input, updates) = *input;
+        self.reported = updates;
         self.counter = self.counter.wrapping_add(1);
-        let input = *self.s.input.lock().unwrap();
         input_report(&input, self.counter, self.started.elapsed().as_micros() as u32)
     }
 }
@@ -625,6 +638,9 @@ mod tests {
         assert_eq!(cfg.len(), config_descriptor().len());
         let report = urb(&mut c, 1, 1, [0; 8], 64, &[]);
         assert_eq!((report.len(), report[0]), (64, 0x05));
+        shared.set_input(&PadInput { buttons: sw::A, ..Default::default() });
+        let report = urb(&mut c, 1, 1, [0; 8], 64, &[]);
+        assert_eq!(p::InputReport::parse_usb(&report).unwrap().buttons, sw::A);
 
         let (cmd, sub, data) = p::usb_read_request(0x13000);
         let request = p::command(p::Transport::Usb, cmd, sub, &data);
