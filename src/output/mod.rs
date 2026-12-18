@@ -4,7 +4,10 @@
 pub(crate) mod usbip;
 mod winuhid;
 
+use crate::protocol::Rumble;
 use anyhow::Result;
+use std::sync::Arc;
+use tokio::sync::watch;
 
 pub use usbip::usbip_installed;
 pub use winuhid::driver_version as winuhid_version;
@@ -79,10 +82,30 @@ pub trait VirtualPad: Send {
     fn update(&mut self, input: &PadInput, positional: bool) -> Result<()>;
 }
 
-pub fn create(mode: OutputMode) -> Result<Box<dyn VirtualPad>> {
+/// Where a virtual pad publishes the rumble games ask it for. Dropped with its pad, after the
+/// pad's callbacks have stopped, it turns rumble off so it can't outlive the pad.
+pub struct RumbleOut(Arc<watch::Sender<Rumble>>);
+
+impl RumbleOut {
+    pub fn new(to: Arc<watch::Sender<Rumble>>) -> Self {
+        Self(to)
+    }
+
+    fn set(&self, r: Rumble) {
+        self.0.send_replace(r);
+    }
+}
+
+impl Drop for RumbleOut {
+    fn drop(&mut self) {
+        self.set(Rumble::default());
+    }
+}
+
+pub fn create(mode: OutputMode, rumble: RumbleOut) -> Result<Box<dyn VirtualPad>> {
     Ok(match mode {
         OutputMode::Native => Box::new(usbip::NativePad::plug_in()?),
-        OutputMode::Xbox => Box::new(winuhid::XboxPad::plug_in()?),
+        OutputMode::Xbox => Box::new(winuhid::XboxPad::plug_in(rumble)?),
         OutputMode::DualShock4 => Box::new(winuhid::PsPad::dualshock4()?),
         OutputMode::DualSense => Box::new(winuhid::PsPad::dualsense()?),
     })

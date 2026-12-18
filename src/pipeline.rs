@@ -1,7 +1,7 @@
 //! Path from parsed input reports to the virtual pad, shared by BLE and USB.
 //! One virtual pad is fed by a Pro Controller 2, a Joy-Con 2 pair, or one sideways Joy-Con 2.
 
-use crate::output::{self, OutputMode, PadInput, VirtualPad};
+use crate::output::{self, OutputMode, PadInput, RumbleOut, VirtualPad};
 use crate::protocol::{self as p, InputReport, StickCalibration, buttons as b};
 use crate::state::{Connected, Shared, Status, Tone};
 use std::thread;
@@ -258,7 +258,7 @@ impl PadSlot {
             thread::sleep(REPLUG_GAP);
         }
         self.mode = Some(want);
-        match output::create(want) {
+        match output::create(want, RumbleOut::new(shared.rumble.clone())) {
             Ok(p) => {
                 self.pad = Some(p);
                 log::info!("Virtual {} plugged in", want.device_name());

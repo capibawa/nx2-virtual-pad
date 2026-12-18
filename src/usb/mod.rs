@@ -6,7 +6,7 @@ mod winusb;
 
 use crate::hidhide;
 use crate::pipeline::{Feed, Slot};
-use crate::protocol::{self as p, InputReport, StickCalibration};
+use crate::protocol::{self as p, InputReport, RumblePacer, StickCalibration};
 use crate::state::{Shared, Status, Tone};
 use anyhow::{Result, anyhow, bail};
 use hidapi::{HidApi, HidDevice};
@@ -168,8 +168,15 @@ fn read_loop(
     let mut last_init = Instant::now();
     let mut last_cloak = Instant::now() - Duration::from_secs(1);
     let mut retries = 0;
+    let mut rumble = RumblePacer::default();
     let mut buf = [0u8; 64];
     loop {
+        // Input arrives every few ms, often enough to pace rumble from here.
+        let want = *shared.rumble.borrow();
+        if let Some((r, seq)) = rumble.poll(want, Instant::now()) {
+            let report = p::rumble_report(p::Transport::Usb, p::PRO_CONTROLLER2_PID, r, seq);
+            dev.write(&report).map_err(|e| end(anyhow!("rumble write failed ({e})"), got_input))?;
+        }
         if last_cloak.elapsed() > Duration::from_millis(250) {
             last_cloak = Instant::now();
             // Only hide once something can replace it, or games would see no controller.

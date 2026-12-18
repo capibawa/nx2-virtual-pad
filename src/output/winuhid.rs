@@ -1,15 +1,15 @@
 //! Xbox One, DualShock 4 and DualSense devices via the WinUHid driver
 //! (SDK compiled in by build.rs from vendor/winuhid).
 
-use super::{PadInput, VirtualPad};
-use crate::protocol::buttons as sw;
+use super::{PadInput, RumbleOut, VirtualPad};
+use crate::protocol::{Rumble, buttons as sw};
 use anyhow::{Result, bail};
 use std::ffi::c_void;
 
 unsafe extern "C" {
     fn WinUHidGetDriverInterfaceVersion() -> u32;
 
-    fn WinUHidXOneCreate(info: *const c_void, ff: *const c_void, ctx: *mut c_void) -> *mut c_void;
+    fn WinUHidXOneCreate(info: *const c_void, ff: Option<XOneFfCallback>, ctx: *const c_void) -> *mut c_void;
     fn WinUHidXOneInitializeInputReport(report: *mut XOneReport);
     fn WinUHidXOneSetHatState(report: *mut XOneReport, hat_x: i32, hat_y: i32);
     fn WinUHidXOneReportInput(pad: *mut c_void, report: *const XOneReport) -> i32;
@@ -95,21 +95,38 @@ struct XOneReport {
 }
 const _: () = assert!(size_of::<XOneReport>() == 17);
 
-pub struct XboxPad(*mut c_void);
+/// `WINUHID_XONE_FF_CB`: motor strengths in percent, called on WinUHid's rumble thread.
+type XOneFfCallback =
+    unsafe extern "C" fn(ctx: *const c_void, left: u8, right: u8, left_trigger: u8, right_trigger: u8);
+
+/// The trigger motors have no counterpart on a Switch 2 controller.
+unsafe extern "C" fn xone_rumble(ctx: *const c_void, left: u8, right: u8, _: u8, _: u8) {
+    // SAFETY: `ctx` is the pad's boxed `RumbleOut`, which outlives the rumble thread.
+    let out = unsafe { &*ctx.cast::<RumbleOut>() };
+    out.set(Rumble::from_motors(left as f32 / 100.0, right as f32 / 100.0));
+}
+
+pub struct XboxPad {
+    handle: *mut c_void,
+    /// Callback context; freed after `handle`'s destroy has joined the rumble thread.
+    _rumble: Box<RumbleOut>,
+}
 // WinUHid device handles are internally locked and usable from any thread.
 unsafe impl Send for XboxPad {}
 
 impl XboxPad {
-    pub fn plug_in() -> Result<Self> {
+    pub fn plug_in(rumble: RumbleOut) -> Result<Self> {
         require_driver()?;
-        let h = unsafe { WinUHidXOneCreate(std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) };
-        Ok(Self(created(h, "Xbox One controller")?))
+        let rumble = Box::new(rumble);
+        let ctx = (&*rumble as *const RumbleOut).cast();
+        let h = unsafe { WinUHidXOneCreate(std::ptr::null(), Some(xone_rumble), ctx) };
+        Ok(Self { handle: created(h, "Xbox One controller")?, _rumble: rumble })
     }
 }
 
 impl Drop for XboxPad {
     fn drop(&mut self) {
-        unsafe { WinUHidXOneDestroy(self.0) };
+        unsafe { WinUHidXOneDestroy(self.handle) };
     }
 }
 
@@ -145,7 +162,7 @@ impl VirtualPad for XboxPad {
         r.right_trigger = if b & sw::ZR != 0 { 0x3FF } else { 0 };
         let (hx, hy) = hat(b);
         unsafe { WinUHidXOneSetHatState(&mut r, hx, hy) };
-        reported(unsafe { WinUHidXOneReportInput(self.0, &r) })
+        reported(unsafe { WinUHidXOneReportInput(self.handle, &r) })
     }
 }
 

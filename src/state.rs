@@ -2,12 +2,14 @@
 
 use crate::output::OutputMode;
 use crate::pipeline::Slot;
+use crate::protocol::Rumble;
 use crate::storage;
 use anyhow::{Result, anyhow, bail};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use tokio::sync::watch;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Status {
@@ -158,6 +160,9 @@ pub struct Shared {
     inner: Arc<Mutex<Inner>>,
     owner: Arc<(Mutex<Ownership>, Condvar)>,
     pub settings: Arc<Settings>,
+    /// Rumble the virtual pad was asked for; set by `output::RumbleOut`, read by the controller
+    /// session. Outside `inner` so it doesn't redraw the window.
+    pub rumble: Arc<watch::Sender<Rumble>>,
     /// Where setting changes are saved; `None` if the file couldn't be read, so it isn't overwritten.
     settings_file: Option<Arc<PathBuf>>,
     /// Signals the UI after every state change.
@@ -172,6 +177,7 @@ impl Shared {
             inner: Arc::default(),
             owner: Arc::default(),
             settings: Arc::new(settings),
+            rumble: Arc::new(watch::Sender::new(Rumble::default())),
             settings_file: settings_file.map(Arc::new),
             changed,
         };
