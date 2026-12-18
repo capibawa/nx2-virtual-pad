@@ -34,6 +34,15 @@ pub const INPUT_REPORT_UUID: Uuid = uuid!("ab7de9be-89fe-49ad-828f-118f09df7fd2"
 pub const COMMAND_WRITE_UUID: Uuid = uuid!("649d4ac9-8eb7-4e6c-af44-1ea54fe5f005");
 pub const COMMAND_RESPONSE_UUID: Uuid = uuid!("c765a961-d9d8-4d36-a20a-5315b111836a");
 
+/// Where `rumble_report`s go over BLE (write without response); each product has its own.
+pub fn vibration_uuid(pid: u16) -> Uuid {
+    match pid {
+        JOYCON2_LEFT_PID => uuid!("289326cb-a471-485d-a8f4-240c14f18241"),
+        JOYCON2_RIGHT_PID => uuid!("fa19b0fb-cd1f-46a7-84a1-bbb09e00c149"),
+        _ => uuid!("cc483f51-9258-427d-a939-630c31f72b05"),
+    }
+}
+
 /// Fields of Nintendo's manufacturer data (company ID already stripped by the BLE stack).
 #[derive(Debug, Clone, Copy)]
 pub struct Advertisement {
@@ -81,8 +90,15 @@ fn is_joycon(pid: u16) -> bool {
     matches!(pid, JOYCON2_LEFT_PID | JOYCON2_RIGHT_PID)
 }
 
+/// Vibration setup, as the console sends it to each product (and SDL to a wired Pro
+/// Controller). What the bytes mean isn't known.
+fn vibration_setup(pid: u16) -> Step {
+    let middle: [u8; 8] = if is_joycon(pid) { [0x59, 0x09, 0, 0, 0xff, 0xff, 0xff, 0xff] } else { [0xff; 8] };
+    (0x0a, 0x08, [&[0x01][..], &middle, &[0x35, 0x00, 0x46], &[0; 8]].concat())
+}
+
 /// BLE bring-up as a Switch 2 console does it, minus its memory reads and pairing
-/// (done separately): feature mask, LEDs, a short connect rumble.
+/// (done separately): feature mask, LEDs, a short connect rumble, vibration setup.
 pub fn ble_init(pid: u16) -> Vec<Step> {
     let features = if is_joycon(pid) { FEATURES_JOYCON } else { FEATURES_PRO };
     let mut steps = vec![(0x07, 0x01, vec![]), (0x16, 0x01, vec![])];
@@ -94,6 +110,7 @@ pub fn ble_init(pid: u16) -> Vec<Step> {
         (0x09, 0x07, player_leds(1)),
         (0x0c, 0x02, vec![features, 0, 0, 0]),
         (0x11, 0x03, vec![]),
+        vibration_setup(pid),
         (0x0c, 0x04, vec![features, 0, 0, 0]),
     ]);
     steps
@@ -155,8 +172,7 @@ pub fn usb_init() -> Vec<Step> {
         (0x07, 0x01, vec![]),
         (0x0c, 0x02, vec![0x27, 0, 0, 0]),
         (0x11, 0x01, vec![]),
-        // Vibration setup, as SDL and the console send it; the format isn't understood.
-        (0x0a, 0x08, [&[0x01][..], &[0xff; 8], &[0x35, 0x00, 0x46], &[0; 8]].concat()),
+        vibration_setup(PRO_CONTROLLER2_PID),
         (0x0c, 0x04, vec![0x27, 0, 0, 0]),
         // SDL labels the second "enable rumble"; the first is unknown but precedes it there.
         (0x01, 0x0c, vec![]),
@@ -301,6 +317,11 @@ impl RumblePacer {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         Some((want, seq))
+    }
+
+    /// When `poll` may next send without a change in the rumble wanted.
+    pub fn next_due(&self) -> Option<Instant> {
+        self.next
     }
 }
 
@@ -485,6 +506,21 @@ mod tests {
         let mask = |pid| ble_init(pid).into_iter().find(|s| (s.0, s.1) == (0x0c, 0x04)).unwrap().2[0];
         assert_eq!(mask(PRO_CONTROLLER2_PID), 0x2f);
         assert_eq!(mask(JOYCON2_LEFT_PID), 0x37);
+    }
+
+    #[test]
+    fn vibration_setup_matches_console_captures() {
+        // Frames from the research notes' BLE initialisation sequences.
+        let frame = |pid| {
+            let (c, s, d) = ble_init(pid).into_iter().find(|s| (s.0, s.1) == (0x0a, 0x08)).unwrap();
+            command(Transport::Ble, c, s, &d)
+        };
+        let head = [0x0a, 0x91, 0x01, 0x08, 0x00, 0x14, 0x00, 0x00, 0x01];
+        let tail = [0x35, 0x00, 0x46, 0, 0, 0, 0, 0, 0, 0, 0];
+        let pro = [&head[..], &[0xff; 8], &tail].concat();
+        let joycon = [&head[..], &[0x59, 0x09, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff], &tail].concat();
+        assert_eq!(frame(PRO_CONTROLLER2_PID), pro);
+        assert_eq!(frame(JOYCON2_RIGHT_PID), joycon);
     }
 
     #[test]
