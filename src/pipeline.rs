@@ -239,24 +239,17 @@ impl Feed {
     }
 
     fn announce(&self, shared: &Shared) {
-        let has = |s: Slot| self.parts[s.index()].is_some();
-        let label = match (has(Slot::Pro), has(Slot::Left), has(Slot::Right)) {
-            (true, _, _) => Slot::Pro.name().to_string(),
-            (false, true, true) => "Joy-Con 2 pair".to_string(),
-            (false, true, false) => format!("{} (sideways)", Slot::Left.name()),
-            _ => format!("{} (sideways)", Slot::Right.name()),
-        };
         let wired = self.wired;
         let controllers = [Slot::Left, Slot::Right, Slot::Pro]
             .into_iter()
-            .filter(|s| has(*s))
+            .filter(|s| self.parts[s.index()].is_some())
             .map(|slot| Connected { slot, wired, battery_volts: 0.0 });
         shared.with(|i| {
             let old = std::mem::take(&mut i.controllers);
             i.controllers = controllers
                 .map(|c| old.iter().find(|o| o.slot == c.slot).copied().unwrap_or(c))
                 .collect();
-            i.status = Status::Connected(label);
+            i.status = Status::Connected;
         });
     }
 }

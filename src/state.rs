@@ -12,7 +12,7 @@ pub enum Status {
     Starting,
     Scanning,
     Connecting(String),
-    Connected(String),
+    Connected,
     Error(String),
 }
 

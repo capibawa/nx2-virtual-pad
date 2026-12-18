@@ -106,7 +106,6 @@ fn session(api: &HidApi, found: &Found, shared: &Shared) -> Result<(), SessionEn
 
     let mut feed = Feed::new(shared, true);
     feed.attach(shared, Slot::Pro, cal);
-    shared.set_status(Status::Connected(format!("{} (USB)", Slot::Pro.name())));
     log::info!("Connected over USB ({})", chan.name());
 
     let mut cloak = Cloak { instance: found.instance.clone(), failed: false };
