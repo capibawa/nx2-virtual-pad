@@ -34,3 +34,17 @@ pub fn write_settings(path: &Path, text: &str) -> Result<()> {
     drop(f);
     fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
 }
+
+/// Starts this run's log, keeping the previous run's next to it.
+pub fn open_log() -> Result<(File, PathBuf)> {
+    let dir = data_dir()?;
+    let path = dir.join("nx2-virtual-pad.log");
+    match fs::rename(&path, dir.join("nx2-virtual-pad.previous.log")) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("keeping the previous log {}", path.display()));
+        }
+        _ => {}
+    }
+    let file = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+    Ok((file, path))
+}

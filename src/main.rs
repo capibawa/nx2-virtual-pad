@@ -45,6 +45,8 @@ const SEGMENT_RADIUS: f32 = RADIUS - SEGMENT_INSET;
 
 struct MainView {
     shared: Shared,
+    /// This run's log; `None` when logging to the console.
+    log_file: Option<PathBuf>,
     _activation: Subscription,
 }
 
@@ -61,7 +63,13 @@ struct Snapshot {
 }
 
 impl MainView {
-    fn new(shared: Shared, mut changes: UnboundedReceiver<()>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        shared: Shared,
+        mut changes: UnboundedReceiver<()>,
+        log_file: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // Workers run on their own threads; redraw once per burst of changes.
         cx.spawn(async move |this, cx| {
             while changes.next().await.is_some() {
@@ -78,7 +86,7 @@ impl MainView {
                 detect_drivers(&this.shared);
             }
         });
-        Self { shared, _activation: activation }
+        Self { shared, log_file, _activation: activation }
     }
 
     fn controllers(&self, s: &Snapshot) -> Div {
@@ -249,6 +257,20 @@ impl Render for MainView {
             .text_sm()
             .child(section("Controllers", self.controllers(&s)))
             .child(section("Output", self.output(&s, cx)))
+            .when_some(self.log_file.clone(), |d, path| {
+                d.child(
+                    div().mt_auto().flex().justify_end().px(px(1. + ROW_X)).child(
+                        div()
+                            .id("log")
+                            .text_xs()
+                            .text_color(rgb(FAINT))
+                            .cursor_pointer()
+                            .hover(|d| d.text_color(rgb(MUTED)))
+                            .child("Show log file")
+                            .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&path))),
+                    ),
+                )
+            })
             .child(toasts)
     }
 }
@@ -409,6 +431,21 @@ fn detect_drivers(shared: &Shared) {
     });
 }
 
+/// Release builds have no console, so they log to a file, which this returns.
+fn init_logging() -> Result<Option<PathBuf>> {
+    let mut logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    let file = if cfg!(debug_assertions) {
+        Ok(None)
+    } else {
+        storage::open_log().map(|(file, path)| {
+            logger.target(env_logger::Target::Pipe(Box::new(file))).write_style(env_logger::WriteStyle::Never);
+            Some(path)
+        })
+    };
+    logger.init();
+    file
+}
+
 /// The saved settings, and where to save changes.
 fn load_settings() -> Result<(Settings, PathBuf)> {
     let path = storage::settings_path()?;
@@ -420,9 +457,12 @@ fn load_settings() -> Result<(Settings, PathBuf)> {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     // Shown once the window is up.
     let mut problems = Vec::new();
+    let log_file = init_logging().unwrap_or_else(|e| {
+        problems.push(format!("Couldn't open the log file: {e:#}."));
+        None
+    });
     let (settings, settings_file) = match load_settings() {
         Ok((s, path)) => (s, Some(path)),
         Err(e) => {
@@ -451,8 +491,8 @@ fn main() {
             }
         })
         .detach();
-        // Fits the tallest usual content: a Joy-Con pair with every output setting shown.
-        let bounds = Bounds::centered(None, size(px(460.), px(440.)), cx);
+        // Fits the tallest usual content: a Joy-Con pair with every output setting shown, and the log link.
+        let bounds = Bounds::centered(None, size(px(460.), px(464.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -460,7 +500,7 @@ fn main() {
                 is_resizable: false,
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| MainView::new(shared, changes, window, cx)),
+            move |window, cx| cx.new(|cx| MainView::new(shared, changes, log_file, window, cx)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);
