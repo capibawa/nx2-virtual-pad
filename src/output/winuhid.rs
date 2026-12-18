@@ -114,12 +114,12 @@ impl Drop for XboxPad {
 }
 
 impl VirtualPad for XboxPad {
-    fn update(&mut self, i: &PadInput) -> Result<()> {
+    fn update(&mut self, i: &PadInput, positional: bool) -> Result<()> {
         let b = i.buttons;
         let mut r = XOneReport::default();
         unsafe { WinUHidXOneInitializeInputReport(&mut r) };
         let (south, east, west, north) =
-            if i.positional { (sw::B, sw::A, sw::Y, sw::X) } else { (sw::A, sw::B, sw::X, sw::Y) };
+            if positional { (sw::B, sw::A, sw::Y, sw::X) } else { (sw::A, sw::B, sw::X, sw::Y) };
         r.buttons1 = bits(
             b,
             &[
@@ -290,7 +290,7 @@ impl Drop for PsPad {
 }
 
 impl VirtualPad for PsPad {
-    fn update(&mut self, i: &PadInput) -> Result<()> {
+    fn update(&mut self, i: &PadInput, _positional: bool) -> Result<()> {
         let mut r = PsReport::default();
         unsafe { (self.api.init)(&mut r) };
         fill_ps(&mut r, &self.api.layout, i);

@@ -146,7 +146,7 @@ impl Drop for NativePad {
 }
 
 impl VirtualPad for NativePad {
-    fn update(&mut self, i: &PadInput) -> Result<()> {
+    fn update(&mut self, i: &PadInput, _positional: bool) -> Result<()> {
         *self.shared.input.lock().unwrap() = *i;
         Ok(())
     }
@@ -556,7 +556,6 @@ mod tests {
             right: (0.0, 0.0),
             accel: [1, -2, 3],
             gyro: [-4, 5, -6],
-            positional: true,
         };
         let r = input_report(&input, 7, 1234);
         let parsed = p::InputReport::parse_usb(&r).unwrap();

@@ -48,7 +48,7 @@ impl OutputMode {
 }
 
 /// One frame of controller state handed to a virtual device.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PadInput {
     /// Switch button bits (see `protocol::buttons`).
     pub buttons: u32,
@@ -58,12 +58,11 @@ pub struct PadInput {
     /// Motion in report 0x05 units: ±8 g and ±2000 °/s full scale.
     pub accel: [i16; 3],
     pub gyro: [i16; 3],
-    /// Xbox only: true = positional (Switch B → Xbox A), false = match labels.
-    pub positional: bool,
 }
 
 pub trait VirtualPad: Send {
-    fn update(&mut self, input: &PadInput) -> Result<()>;
+    /// `positional` is Xbox only: true maps Switch B to Xbox A, false matches the labels.
+    fn update(&mut self, input: &PadInput, positional: bool) -> Result<()>;
 }
 
 pub fn create(mode: OutputMode) -> Result<Box<dyn VirtualPad>> {

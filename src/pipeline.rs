@@ -64,41 +64,30 @@ impl Slot {
     }
 }
 
-/// One controller's latest input, sticks calibrated.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Frame {
-    pub buttons: u32,
-    pub left: (f32, f32),
-    pub right: (f32, f32),
-    pub accel: [i16; 3],
-    pub gyro: [i16; 3],
-}
-
-impl Frame {
-    fn from_report(slot: Slot, cal: &[StickCalibration; 2], r: &InputReport) -> Self {
-        let mut f = Frame {
-            buttons: r.buttons & slot.buttons(),
-            accel: r.accel,
-            gyro: r.gyro,
-            ..Default::default()
-        };
-        match slot {
-            Slot::Pro => {
-                f.left = cal[0].apply(r.left_raw, STICK_DEADZONE);
-                f.right = cal[1].apply(r.right_raw, STICK_DEADZONE);
-            }
-            Slot::Left => f.left = cal[0].apply(r.left_raw, STICK_DEADZONE),
-            Slot::Right => f.right = cal[1].apply(r.right_raw, STICK_DEADZONE),
+/// One controller's input, sticks calibrated and other controllers' buttons masked off.
+fn frame(slot: Slot, cal: &[StickCalibration; 2], r: &InputReport) -> PadInput {
+    let mut f = PadInput {
+        buttons: r.buttons & slot.buttons(),
+        accel: r.accel,
+        gyro: r.gyro,
+        ..Default::default()
+    };
+    match slot {
+        Slot::Pro => {
+            f.left = cal[0].apply(r.left_raw, STICK_DEADZONE);
+            f.right = cal[1].apply(r.right_raw, STICK_DEADZONE);
         }
-        f
+        Slot::Left => f.left = cal[0].apply(r.left_raw, STICK_DEADZONE),
+        Slot::Right => f.right = cal[1].apply(r.right_raw, STICK_DEADZONE),
     }
+    f
 }
 
 /// Merges the connected controllers' frames into one, or `None` if none has reported yet.
-pub fn combine(pro: Option<&Frame>, left: Option<&Frame>, right: Option<&Frame>) -> Option<Frame> {
+pub fn combine(pro: Option<&PadInput>, left: Option<&PadInput>, right: Option<&PadInput>) -> Option<PadInput> {
     match (pro, left, right) {
         (Some(p), _, _) => Some(*p),
-        (None, Some(l), Some(r)) => Some(Frame {
+        (None, Some(l), Some(r)) => Some(PadInput {
             buttons: l.buttons | r.buttons,
             left: l.left,
             right: r.right,
@@ -119,7 +108,7 @@ fn remap(buttons: u32, clear: u32, map: &[(u32, u32)]) -> u32 {
 
 /// Left Joy-Con held sideways: turned a quarter counter-clockwise, rail up, stick on the
 /// left. Arrows act as face buttons by position; the rail's SL/SR act as L/R, as on a Switch.
-fn sideways_left(f: &Frame) -> Frame {
+fn sideways_left(f: &PadInput) -> PadInput {
     let map = [
         (b::UP, b::Y),
         (b::DOWN, b::A),
@@ -131,7 +120,7 @@ fn sideways_left(f: &Frame) -> Frame {
     ];
     let clear = b::UP | b::DOWN | b::LEFT | b::RIGHT | b::SL_L | b::SR_L | b::L | b::ZL | b::MINUS;
     let (x, y) = f.left;
-    Frame {
+    PadInput {
         buttons: remap(f.buttons, clear, &map),
         left: (-y, x),
         right: (0.0, 0.0),
@@ -141,7 +130,7 @@ fn sideways_left(f: &Frame) -> Frame {
 }
 
 /// Right Joy-Con held sideways: turned a quarter clockwise; its stick becomes the left stick.
-fn sideways_right(f: &Frame) -> Frame {
+fn sideways_right(f: &PadInput) -> PadInput {
     let map = [
         (b::A, b::B),
         (b::X, b::A),
@@ -153,7 +142,7 @@ fn sideways_right(f: &Frame) -> Frame {
     ];
     let clear = b::A | b::B | b::X | b::Y | b::SL_R | b::SR_R | b::R | b::ZR | b::R_STICK;
     let (x, y) = f.right;
-    Frame {
+    PadInput {
         buttons: remap(f.buttons, clear, &map),
         left: (y, -x),
         right: (0.0, 0.0),
@@ -172,7 +161,7 @@ fn rotate_right(v: [i16; 3]) -> [i16; 3] {
 
 struct Part {
     cal: [StickCalibration; 2],
-    last: Option<Frame>,
+    last: Option<PadInput>,
     /// Battery as last shown in the UI; only real changes are written back.
     shown_volts: f32,
 }
@@ -210,7 +199,7 @@ impl Feed {
 
     pub fn report(&mut self, shared: &Shared, slot: Slot, r: &InputReport) {
         let Some(part) = self.parts[slot.index()].as_mut() else { return };
-        part.last = Some(Frame::from_report(slot, &part.cal, r));
+        part.last = Some(frame(slot, &part.cal, r));
         let volts = r.battery_volts;
         if (volts - part.shown_volts).abs() >= 0.02 {
             part.shown_volts = volts;
@@ -228,14 +217,7 @@ impl Feed {
         let last = |s: Slot| self.parts[s.index()].as_ref().and_then(|p| p.last.as_ref());
         let Some(f) = combine(last(Slot::Pro), last(Slot::Left), last(Slot::Right)) else { return };
         self.pad.sync(shared);
-        self.pad.update(&PadInput {
-            buttons: f.buttons,
-            left: f.left,
-            right: f.right,
-            accel: f.accel,
-            gyro: f.gyro,
-            positional: shared.settings.positional(),
-        });
+        self.pad.update(&f, shared.settings.positional());
     }
 
     fn announce(&self, shared: &Shared) {
@@ -280,9 +262,9 @@ impl PadSlot {
         shared.with(|i| i.active_pad = active);
     }
 
-    fn update(&mut self, input: &PadInput) {
+    fn update(&mut self, input: &PadInput, positional: bool) {
         if let Some(pad) = self.pad.as_mut()
-            && let Err(e) = pad.update(input)
+            && let Err(e) = pad.update(input, positional)
         {
             log::warn!("virtual pad update failed: {e:#}");
         }
@@ -293,8 +275,8 @@ impl PadSlot {
 mod tests {
     use super::*;
 
-    fn frame(buttons: u32, left: (f32, f32), right: (f32, f32)) -> Frame {
-        Frame { buttons, left, right, accel: [1, 2, 3], gyro: [10, 20, 30] }
+    fn frame(buttons: u32, left: (f32, f32), right: (f32, f32)) -> PadInput {
+        PadInput { buttons, left, right, accel: [1, 2, 3], gyro: [10, 20, 30] }
     }
 
     #[test]
