@@ -21,6 +21,9 @@ use pipeline::Slot;
 use state::{Connected, Notice, Settings, Shared, Status, Tone};
 use std::path::PathBuf;
 
+/// Also how a second copy finds this one's window.
+const TITLE: &str = "NX2 Virtual Pad";
+
 const BG: u32 = 0x17181c;
 const GROUP: u32 = 0x222429;
 const BORDER: u32 = 0x31343c;
@@ -431,6 +434,32 @@ fn detect_drivers(shared: &Shared) {
     });
 }
 
+/// Claims being the only running copy, as two would fight over the controllers.
+/// Otherwise brings the other copy's window forward and returns false.
+fn claim_single_instance() -> Result<bool> {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow};
+    use windows::core::{HSTRING, PCWSTR, w};
+
+    // Owned by this thread for the life of the process, so it's never closed.
+    let mutex = unsafe { CreateMutexW(None, true, w!("Local\\nx2-virtual-pad")) }.context("creating the app mutex")?;
+    if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        return Ok(true);
+    }
+    if let Ok(other) = unsafe { FindWindowW(PCWSTR::null(), &HSTRING::from(TITLE)) } {
+        // Best effort: Windows may only flash its taskbar button instead.
+        unsafe {
+            let _ = ShowWindow(other, SW_RESTORE);
+            let _ = SetForegroundWindow(other);
+        }
+        return Ok(false);
+    }
+    // No window: the other copy is closing (turning controllers off) or still starting.
+    let wait = unsafe { WaitForSingleObject(mutex, 5000) };
+    Ok(wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED)
+}
+
 /// Release builds have no console, so they log to a file, which this returns.
 fn init_logging() -> Result<Option<PathBuf>> {
     let mut logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
@@ -459,6 +488,11 @@ fn load_settings() -> Result<(Settings, PathBuf)> {
 fn main() {
     // Shown once the window is up.
     let mut problems = Vec::new();
+    match claim_single_instance() {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => problems.push(format!("Couldn't check for another running copy: {e:#}.")),
+    }
     let log_file = init_logging().unwrap_or_else(|e| {
         problems.push(format!("Couldn't open the log file: {e:#}."));
         None
@@ -496,7 +530,7 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions { title: Some("NX2 Virtual Pad".into()), ..Default::default() }),
+                titlebar: Some(TitlebarOptions { title: Some(TITLE.into()), ..Default::default() }),
                 is_resizable: false,
                 ..Default::default()
             },
