@@ -512,6 +512,14 @@ fn main() {
     if let Some(id) = hidhide::release_leftover() {
         log::info!("Unhid {id}, left hidden by a previous run");
     }
+    if shared.read(|i| i.hidhide_installed)
+        && let Err(e) = hidhide::allow_this_app()
+    {
+        shared.notice(
+            Tone::Warning,
+            format!("Couldn't allow this app in HidHide, so a hidden wired controller won't be found: {e:#}"),
+        );
+    }
     let ble = ble::spawn(shared.clone());
     usb::spawn(shared.clone());
 

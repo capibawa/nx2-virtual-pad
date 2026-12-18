@@ -141,6 +141,12 @@ pub fn installed() -> bool {
     Control::open().is_ok()
 }
 
+/// Lets this app open hidden controllers. `hide` does this too, but a controller another tool
+/// hid would otherwise stay invisible to us, so we'd never get as far as hiding it ourselves.
+pub fn allow_this_app() -> Result<()> {
+    Control::open()?.allow_self()
+}
+
 /// True while this process has the controller hidden.
 pub fn is_hidden() -> bool {
     STATE.lock().unwrap().hidden.is_some()
