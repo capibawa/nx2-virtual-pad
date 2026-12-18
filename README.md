@@ -15,8 +15,7 @@ The Pro Controller works over Bluetooth or USB. Joy-Cons work over Bluetooth.
 
 Native mode is for Steam and SDL3 games, which support the controller directly.
 
-Games' rumble reaches the controller in every mode. In a browser only DualShock 4 mode
-rumbles, as Chrome and Edge can't rumble a DualSense on Windows.
+Games' rumble reaches the controller in every mode.
 
 ## Use
 
