@@ -239,14 +239,19 @@ impl Feed {
 struct PadSlot {
     mode: Option<OutputMode>,
     pad: Option<Box<dyn VirtualPad>>,
+    /// Whether `mode`'s driver was installed when its pad was created, so a pad that failed
+    /// for want of a driver is retried once the driver turns up.
+    driver_installed: bool,
 }
 
 impl PadSlot {
     fn sync(&mut self, shared: &Shared) {
         let want = shared.settings.mode();
-        if self.mode == Some(want) {
+        let driver_installed = shared.read(|i| i.driver_installed(want));
+        if self.mode == Some(want) && (self.pad.is_some() || driver_installed == self.driver_installed) {
             return;
         }
+        self.driver_installed = driver_installed;
         // A consumer that sees the old pad leave and the new one arrive in the same poll assigns
         // the new one before it frees the old slot, so the pad would show up as gamepad 2.
         if self.pad.take().is_some() {

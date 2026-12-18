@@ -57,6 +57,16 @@ pub struct Inner {
     pub real_hidden: bool,
 }
 
+impl Inner {
+    /// Whether the driver `mode` needs was found at the last check.
+    pub fn driver_installed(&self, mode: OutputMode) -> bool {
+        match mode {
+            OutputMode::Native => self.usbip_installed,
+            _ => self.winuhid_version.is_some(),
+        }
+    }
+}
+
 /// User choices, changed from the UI and read by the workers.
 pub struct Settings {
     /// Xbox only: true = positional (Switch B → Xbox A), false = match printed labels.

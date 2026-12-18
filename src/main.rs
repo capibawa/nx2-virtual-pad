@@ -13,7 +13,7 @@ use anyhow::{Context as _, Result};
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
-    App, Bounds, Context, Div, FontWeight, SharedString, Stateful, TitlebarOptions, Window, WindowBounds,
+    App, Bounds, Context, Div, FontWeight, SharedString, Stateful, Subscription, TitlebarOptions, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, relative, rgb, rgba, size,
 };
 use output::OutputMode;
@@ -45,6 +45,7 @@ const SEGMENT_RADIUS: f32 = RADIUS - SEGMENT_INSET;
 
 struct MainView {
     shared: Shared,
+    _activation: Subscription,
 }
 
 /// One consistent copy of the shared state per frame.
@@ -52,15 +53,15 @@ struct Snapshot {
     status: Status,
     notice: Option<Notice>,
     active: Option<OutputMode>,
-    winuhid: bool,
-    usbip: bool,
+    /// Per `OutputMode::ALL`: its driver is installed.
+    drivers: [bool; 4],
     hidhide: bool,
     hidden: bool,
     controllers: Vec<Connected>,
 }
 
 impl MainView {
-    fn new(shared: Shared, mut changes: UnboundedReceiver<()>, cx: &mut Context<Self>) -> Self {
+    fn new(shared: Shared, mut changes: UnboundedReceiver<()>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Workers run on their own threads; redraw once per burst of changes.
         cx.spawn(async move |this, cx| {
             while changes.next().await.is_some() {
@@ -71,7 +72,13 @@ impl MainView {
             }
         })
         .detach();
-        Self { shared }
+        // Picks up a driver installed while the app runs, say from a "Get it" link.
+        let activation = cx.observe_window_activation(window, |this, window, _| {
+            if window.is_window_active() {
+                detect_drivers(&this.shared);
+            }
+        });
+        Self { shared, _activation: activation }
     }
 
     fn controllers(&self, s: &Snapshot) -> Div {
@@ -102,7 +109,7 @@ impl MainView {
     fn output(&self, s: &Snapshot, cx: &mut Context<Self>) -> Div {
         let settings = &self.shared.settings;
         let mode = settings.mode();
-        let ready = |m| if m == OutputMode::Native { s.usbip } else { s.winuhid };
+        let ready = |m: OutputMode| s.drivers[m.to_u8() as usize];
 
         let modes =
             div().flex().p(px(SEGMENT_INSET)).rounded(px(RADIUS)).bg(rgb(BG)).children(OutputMode::ALL.map(|m| {
@@ -192,8 +199,7 @@ impl Render for MainView {
             status: i.status.clone(),
             notice: i.notice.clone(),
             active: i.active_pad,
-            winuhid: i.winuhid_version.is_some(),
-            usbip: i.usbip_installed,
+            drivers: OutputMode::ALL.map(|m| i.driver_installed(m)),
             hidhide: i.hidhide_installed,
             hidden: i.real_hidden,
             controllers: i.controllers.clone(),
@@ -401,9 +407,6 @@ fn detect_drivers(shared: &Shared) {
         i.usbip_installed = usbip;
         i.hidhide_installed = hidhide;
     });
-    if let Some(id) = hidhide::release_leftover() {
-        log::info!("Unhid {id}, left hidden by a previous run");
-    }
 }
 
 /// The saved settings, and where to save changes.
@@ -432,6 +435,9 @@ fn main() {
         shared.notice(Tone::Warning, problems.join(" "));
     }
     detect_drivers(&shared);
+    if let Some(id) = hidhide::release_leftover() {
+        log::info!("Unhid {id}, left hidden by a previous run");
+    }
     let ble = ble::spawn(shared.clone());
     usb::spawn(shared.clone());
 
@@ -454,7 +460,7 @@ fn main() {
                 is_resizable: false,
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| MainView::new(shared, changes, cx)),
+            move |window, cx| cx.new(|cx| MainView::new(shared, changes, window, cx)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);
