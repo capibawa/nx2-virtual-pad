@@ -145,7 +145,7 @@ fn read_loop(
             continue;
         }
         last_input = Instant::now();
-        let Some(r) = p::usb_to_common(&buf[..n]).and_then(|b| InputReport::parse(&b)) else { continue };
+        let Some(r) = InputReport::parse_usb(&buf[..n]) else { continue };
         got_input = true;
         if buf[0] == p::REPORT_COMMON {
             full_report = true;

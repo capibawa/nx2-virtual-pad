@@ -170,24 +170,7 @@ pub const REPORT_PRO: u8 = 0x09;
 pub const HID_OUTPUT_REPORT: u8 = 0x02;
 pub const HID_OUTPUT_LEN: usize = 0x2a;
 
-/// A wired input report (id byte first) as a BLE-layout 0x05 body. Report 0x09 is
-/// what the controller sends until it is switched to 0x05; it carries no motion.
-pub fn usb_to_common(data: &[u8]) -> Option<Vec<u8>> {
-    match *data.first()? {
-        REPORT_COMMON if data.len() > MIN_REPORT => Some(data[1..].to_vec()),
-        REPORT_PRO if data.len() >= 12 => {
-            let mut body = vec![0u8; 64];
-            body[4..8].copy_from_slice(&pro_report_buttons([data[3], data[4], data[5]]).to_le_bytes());
-            body[10..16].copy_from_slice(&data[6..12]);
-            // Byte 2 bits 2..5: battery level 0..9. Map it onto the 3.3–4.1 V range the UI uses.
-            let level = ((data[2] >> 2) & 0x0f).min(9) as u32;
-            body[31..33].copy_from_slice(&((3300 + level * 800 / 9) as u16).to_le_bytes());
-            Some(body)
-        }
-        _ => None,
-    }
-}
-
+/// Report 0x09's three button bytes as report 0x05 button bits.
 fn pro_report_buttons(bytes: [u8; 3]) -> u32 {
     use buttons::*;
     const ORDER: [[u32; 8]; 3] = [
@@ -331,6 +314,26 @@ impl InputReport {
             gyro: [s16(0x36), s16(0x38), s16(0x3a)],
         })
     }
+
+    /// A wired input report (id byte first). Report 0x09 is what the controller sends
+    /// until it is switched to 0x05; it carries no motion.
+    pub fn parse_usb(data: &[u8]) -> Option<Self> {
+        match *data.first()? {
+            REPORT_COMMON => Self::parse(&data[1..]),
+            REPORT_PRO if data.len() >= 12 => {
+                // Byte 2 bits 2..5: battery level 0..9. Map it onto the 3.3–4.1 V range the UI uses.
+                let level = ((data[2] >> 2) & 0x0f).min(9) as u32;
+                Some(Self {
+                    buttons: pro_report_buttons([data[3], data[4], data[5]]),
+                    left_raw: stick_xy(&data[6..9]),
+                    right_raw: stick_xy(&data[9..12]),
+                    battery_volts: (3300 + level * 800 / 9) as f32 / 1000.0,
+                    ..Default::default()
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Two 12-bit values packed little-endian into 3 bytes.
@@ -408,18 +411,18 @@ mod tests {
         let mut common = [0u8; 64];
         common[0] = REPORT_COMMON;
         common[1 + 5] = 0x10; // Home
-        let r = InputReport::parse(&usb_to_common(&common).unwrap()).unwrap();
+        let r = InputReport::parse_usb(&common).unwrap();
         assert_eq!(r.buttons, buttons::HOME);
 
         // 0x09: B + ZL + C, sticks centred, battery level 9.
         let mut pro = [0u8; 64];
         pro[..12].copy_from_slice(&[REPORT_PRO, 0, 9 << 2, 0x01, 0x20, 0x10, 0x00, 0x08, 0x80, 0x00, 0x08, 0x80]);
-        let r = InputReport::parse(&usb_to_common(&pro).unwrap()).unwrap();
+        let r = InputReport::parse_usb(&pro).unwrap();
         assert_eq!(r.buttons, buttons::B | buttons::ZL | buttons::C);
         assert_eq!((r.left_raw, r.right_raw), ((2048, 2048), (2048, 2048)));
         assert!((r.battery_volts - 4.1).abs() < 1e-3);
 
-        assert!(usb_to_common(&[0x30; 64]).is_none());
+        assert!(InputReport::parse_usb(&[0x30; 64]).is_none());
     }
 
     #[test]

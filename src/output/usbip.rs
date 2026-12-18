@@ -559,7 +559,7 @@ mod tests {
             positional: true,
         };
         let r = input_report(&input, 7, 1234);
-        let parsed = p::InputReport::parse(&p::usb_to_common(&r).unwrap()).unwrap();
+        let parsed = p::InputReport::parse_usb(&r).unwrap();
         assert_eq!(parsed.buttons, sw::A | sw::ZL, "SL isn't on a Pro Controller");
         assert_eq!((parsed.left_raw, parsed.right_raw), ((4095, 0), (2048, 2048)));
         assert_eq!((parsed.accel, parsed.gyro), ([1, -2, 3], [-4, 5, -6]));
