@@ -91,11 +91,11 @@ async fn run(shared: &Shared) -> Result<()> {
 
     loop {
         let usb_waiting = shared.usb_waiting();
-        let slots: Vec<Slot> = running.iter().map(|r| r.slot).collect();
-        let want_scan = if running.is_empty() {
-            shared.ble_may_scan()
-        } else {
-            !usb_waiting && slots.len() == 1 && slots[0] != Slot::Pro
+        let want_scan = match running.as_slice() {
+            [] => shared.ble_may_scan(),
+            // A lone Joy-Con can still be joined by its partner.
+            [r] => !usb_waiting && r.slot != Slot::Pro,
+            _ => false,
         };
         if want_scan != scanning {
             if want_scan {
@@ -126,6 +126,7 @@ async fn run(shared: &Shared) -> Result<()> {
                         warn_once((id, "pid"), format!("{} isn't supported yet.", p::product_name(adv.product_id)));
                         continue;
                     };
+                    let slots: Vec<Slot> = running.iter().map(|r| r.slot).collect();
                     if !slot.fits_with(&slots) {
                         warn_once((id, "fit"), format!("{} can't join the controller that's already connected.", slot.name()));
                         continue;
