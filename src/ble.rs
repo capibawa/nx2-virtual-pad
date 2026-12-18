@@ -21,7 +21,8 @@ pub fn spawn(shared: Shared) {
     std::thread::Builder::new()
         .name("ble".into())
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+            // One worker per controller of the largest set, a Joy-Con pair.
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
             rt.block_on(async {
                 loop {
                     if let Err(e) = run(&shared).await {
