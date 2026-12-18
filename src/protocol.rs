@@ -6,6 +6,7 @@
 //! - ndeadly's switch2_controller_research notes: BLE GATT layout, advertisement, BLE
 //!   init and pairing commands, the common input report 0x05.
 
+use std::time::{Duration, Instant};
 use uuid::{Uuid, uuid};
 
 pub const NINTENDO_COMPANY_ID: u16 = 0x0553;
@@ -149,7 +150,12 @@ pub fn usb_init() -> Vec<Step> {
         (0x07, 0x01, vec![]),
         (0x0c, 0x02, vec![0x27, 0, 0, 0]),
         (0x11, 0x01, vec![]),
+        // Vibration setup, as SDL and the console send it; the format isn't understood.
+        (0x0a, 0x08, [&[0x01][..], &[0xff; 8], &[0x35, 0x00, 0x46], &[0; 8]].concat()),
         (0x0c, 0x04, vec![0x27, 0, 0, 0]),
+        // SDL labels the second "enable rumble"; the first is unknown but precedes it there.
+        (0x01, 0x0c, vec![]),
+        (0x01, 0x01, vec![]),
         (0x09, 0x07, player_leds(1)),
         (0x03, 0x0a, vec![REPORT_COMMON, 0, 0, 0]),
         (0x03, 0x0d, vec![0x01, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
@@ -172,7 +178,8 @@ pub fn usb_read_data(reply: &[u8], addr: u32) -> Option<&[u8]> {
 
 pub const REPORT_COMMON: u8 = 0x05;
 pub const REPORT_PRO: u8 = 0x09;
-/// Wired output report used when the bulk interface can't be opened.
+/// The Pro Controller's wired output report: rumble, and commands when the bulk interface
+/// can't be opened.
 pub const HID_OUTPUT_REPORT: u8 = 0x02;
 pub const HID_OUTPUT_LEN: usize = 0x2a;
 
@@ -193,6 +200,86 @@ fn pro_report_buttons(bytes: [u8; 3]) -> u32 {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------- rumble
+
+/// Strongest amplitude sent. SDL caps it here: full strength may harm the controller.
+const RUMBLE_MAX: f32 = 29000.0;
+/// Fixed band frequencies, in the sample's 10-bit units (SDL's values).
+const HIGH_BAND_FREQ: u64 = 0x187;
+const LOW_BAND_FREQ: u64 = 0x112;
+/// A controller plays each packet only briefly, so a held rumble is resent this often.
+const RUMBLE_INTERVAL: Duration = Duration::from_millis(12);
+
+/// Amplitude of the controller's two vibration bands as sent on the wire; 0 is off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rumble {
+    pub low: u16,
+    pub high: u16,
+}
+
+impl Rumble {
+    /// From motor strengths 0..=1: the heavy motor drives the low band, the light one the high.
+    pub fn from_motors(heavy: f32, light: f32) -> Self {
+        let amp = |s: f32| (s.clamp(0.0, 1.0) * RUMBLE_MAX).round() as u16;
+        Self { low: amp(heavy), high: amp(light) }
+    }
+
+    pub fn is_off(self) -> bool {
+        self == Self::default()
+    }
+
+    /// 40 bits, LSB first: high frequency, high amplitude, low frequency, low amplitude,
+    /// 10 bits each; amplitudes keep their top 10 bits.
+    fn sample(self) -> [u8; 5] {
+        let amp = |a: u16| a as u64 >> 6;
+        let v = HIGH_BAND_FREQ | amp(self.high) << 10 | LOW_BAND_FREQ << 20 | amp(self.low) << 30;
+        v.to_le_bytes()[..5].try_into().unwrap()
+    }
+}
+
+/// Rumble output report: report id (0 over BLE), then a 16-byte block per actuator holding
+/// `0x50 | seq` and the sample. The Pro Controller has two actuators and report 0x02,
+/// a Joy-Con one and report 0x01.
+pub fn rumble_report(t: Transport, pid: u16, r: Rumble, seq: u8) -> Vec<u8> {
+    let (id, actuators) = if is_joycon(pid) { (0x01, 1) } else { (HID_OUTPUT_REPORT, 2) };
+    let mut report = match t {
+        Transport::Usb => vec![0; 64],
+        Transport::Ble => vec![0; 0x2a],
+    };
+    if t == Transport::Usb {
+        report[0] = id;
+    }
+    for block in report[1..].chunks_mut(0x10).take(actuators) {
+        block[0] = 0x50 | (seq & 0x0f);
+        block[1..6].copy_from_slice(&r.sample());
+    }
+    report
+}
+
+/// Decides when to send rumble: at once when it starts, then at most every
+/// `RUMBLE_INTERVAL`, repeating a held value, until a stop has been sent.
+#[derive(Default)]
+pub struct RumblePacer {
+    sent: Rumble,
+    /// When the next packet may go; `None` while stopped.
+    next: Option<Instant>,
+    seq: u8,
+}
+
+impl RumblePacer {
+    /// What to send now, with its sequence number, given the rumble wanted.
+    pub fn poll(&mut self, want: Rumble, now: Instant) -> Option<(Rumble, u8)> {
+        if self.next.is_some_and(|t| now < t) || (want.is_off() && self.sent.is_off()) {
+            return None;
+        }
+        self.sent = want;
+        self.next = (!want.is_off()).then_some(now + RUMBLE_INTERVAL);
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        Some((want, seq))
+    }
 }
 
 // ---------------------------------------------------------------- calibration
@@ -442,6 +529,44 @@ mod tests {
         assert_eq!(r.left_raw, (0x800, 0x7ff));
         assert_eq!((r.battery_volts, r.gyro[0]), (3.9, -5));
         assert_eq!(pack_xy(0x800, 0x7ff), [0x00, 0xf8, 0x7f]);
+    }
+
+    #[test]
+    fn rumble_samples_match_sdl() {
+        // Bytes worked out from SDL's EncodeHDRumble.
+        assert_eq!(Rumble { low: 0, high: 0xffc0 }.sample(), [0x87, 0xfd, 0x2f, 0x11, 0x00]);
+        assert_eq!(Rumble { low: 0xffc0, high: 0 }.sample(), [0x87, 0x01, 0x20, 0xd1, 0xff]);
+        assert_eq!(Rumble::from_motors(2.0, -1.0), Rumble { low: 29000, high: 0 }, "clamped and capped");
+    }
+
+    #[test]
+    fn rumble_reports() {
+        let r = Rumble::from_motors(0.5, 0.25);
+        let pro = rumble_report(Transport::Usb, PRO_CONTROLLER2_PID, r, 0x13);
+        assert_eq!((pro.len(), pro[0], pro[1]), (64, 0x02, 0x53));
+        assert_eq!(&pro[2..7], r.sample());
+        assert_eq!(pro[0x01..0x11], pro[0x11..0x21], "both actuators");
+        assert!(pro[0x21..].iter().all(|&b| b == 0));
+
+        let joycon = rumble_report(Transport::Ble, JOYCON2_RIGHT_PID, r, 0);
+        assert_eq!((joycon.len(), joycon[0], joycon[1]), (0x2a, 0x00, 0x50));
+        assert!(joycon[0x11..].iter().all(|&b| b == 0), "one actuator");
+    }
+
+    #[test]
+    fn rumble_pacing() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let (on, off) = (Rumble::from_motors(1.0, 0.0), Rumble::default());
+        let mut p = RumblePacer::default();
+        assert_eq!(p.poll(off, ms(0)), None, "nothing to stop");
+        assert_eq!(p.poll(on, ms(0)), Some((on, 0)), "starts at once");
+        assert_eq!(p.poll(on, ms(5)), None);
+        assert_eq!(p.poll(on, ms(12)), Some((on, 1)), "held rumble is resent");
+        assert_eq!(p.poll(off, ms(20)), None, "a stop waits its turn");
+        assert_eq!(p.poll(off, ms(24)), Some((off, 2)));
+        assert_eq!(p.poll(off, ms(100)), None, "sent once");
+        assert_eq!(p.poll(on, ms(101)), Some((on, 3)));
     }
 
     #[test]
