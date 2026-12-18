@@ -13,6 +13,11 @@ use hidapi::{HidApi, HidDevice};
 use std::ffi::CString;
 use std::thread;
 use std::time::{Duration, Instant};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW,
+    CR_BUFFER_SMALL, CR_SUCCESS,
+};
+use windows::core::{GUID, PCWSTR};
 use winusb::WinUsb;
 
 const POLL: Duration = Duration::from_secs(1);
@@ -29,20 +34,30 @@ pub fn spawn(shared: Shared) {
                     return;
                 }
             };
+            // hidapi opens every HID device to enumerate (~50 ms with a typical set), so it
+            // only reruns when the Pro Controller 2 interfaces present change.
+            let mut seen: Option<Vec<String>> = None;
+            let mut found: Option<Found> = None;
             // A device that failed before sending input is skipped until it is unplugged.
             let mut failed: Option<CString> = None;
             loop {
-                api.refresh_devices().ok();
-                let found = find(&api);
-                if found.is_none() {
-                    failed = None;
+                let present = pro_hid_interfaces()
+                    .inspect_err(|e| log::warn!("listing HID interfaces failed: {e:#}"))
+                    .ok();
+                if present.is_none() || present != seen {
+                    seen = present;
+                    api.refresh_devices().ok();
+                    found = find(&api);
+                    if found.is_none() {
+                        failed = None;
+                    }
                 }
-                if let Some(dev) = found.filter(|f| failed.as_ref() != Some(&f.path))
-                    && let Err(end) = session(&api, &dev, &shared)
+                if let Some(dev) = found.as_ref().filter(|f| failed.as_ref() != Some(&f.path))
+                    && let Err(end) = session(&api, dev, &shared)
                 {
                     log::info!("Wired session ended: {:#}", end.error);
                     if !end.got_input {
-                        failed = Some(dev.path);
+                        failed = Some(dev.path.clone());
                     }
                 }
                 thread::sleep(POLL);
@@ -74,6 +89,33 @@ fn find(api: &HidApi) -> Option<Found> {
         .filter(|d| !d.serial_number().unwrap_or_default().to_uppercase().contains("NX2EMU"))
         .min_by_key(|d| !(d.usage_page() == 0x01 && matches!(d.usage(), 0x04 | 0x05)))
         .map(|d| Found { path: d.path().to_owned(), instance: instance_id(&d.path().to_string_lossy()) })
+}
+
+/// Present HID interface paths with the Pro Controller 2's IDs, our USB/IP device included.
+fn pro_hid_interfaces() -> Result<Vec<String>> {
+    const GUID_DEVINTERFACE_HID: GUID = GUID::from_u128(0x4d1e55b2_f16f_11cf_88cb_001111000030);
+    let ids = format!("VID_{:04X}&PID_{:04X}", p::NINTENDO_VENDOR_ID, p::PRO_CONTROLLER2_PID);
+    let flags = CM_GET_DEVICE_INTERFACE_LIST_PRESENT;
+    loop {
+        let mut len = 0u32;
+        let cr = unsafe { CM_Get_Device_Interface_List_SizeW(&mut len, &GUID_DEVINTERFACE_HID, PCWSTR::null(), flags) };
+        if cr != CR_SUCCESS {
+            bail!("CM_Get_Device_Interface_List_Size: {cr:?}");
+        }
+        let mut buf = vec![0u16; len as usize];
+        match unsafe { CM_Get_Device_Interface_ListW(&GUID_DEVINTERFACE_HID, PCWSTR::null(), &mut buf, flags) } {
+            CR_SUCCESS => {}
+            CR_BUFFER_SMALL => continue, // an interface arrived since the size query
+            cr => bail!("CM_Get_Device_Interface_List: {cr:?}"),
+        }
+        let mut paths: Vec<String> = String::from_utf16_lossy(&buf)
+            .split('\0')
+            .map(str::to_uppercase)
+            .filter(|path| path.contains(&ids))
+            .collect();
+        paths.sort();
+        return Ok(paths);
+    }
 }
 
 /// `\\?\HID#VID_057E&PID_2069&MI_00#8&abc&0&0000#{guid}` → `HID\VID_057E&PID_2069&MI_00\8&ABC&0&0000`.
@@ -321,7 +363,9 @@ mod tests {
     fn device_lookup_runs() {
         let api = HidApi::new().unwrap();
         let found = find(&api);
+        let present = pro_hid_interfaces().unwrap();
+        assert!(found.is_none() || !present.is_empty(), "the cheap listing must see what hidapi finds");
         let cmd = found.as_ref().map(|f| WinUsb::open(&f.instance).map(drop).map_err(|e| format!("{e:#}")));
-        println!("hid: {:?}, winusb: {cmd:?}", found.map(|f| f.instance));
+        println!("hid: {:?}, winusb: {cmd:?}, interfaces: {present:?}", found.map(|f| f.instance));
     }
 }
