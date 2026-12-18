@@ -122,6 +122,12 @@ pub fn ble_pairing(host: u64) -> Vec<Step> {
     ]
 }
 
+/// Turns the controller off. A docked console sends it over USB before it sleeps; there's no
+/// documented reply, so don't wait for one.
+pub fn power_off() -> Step {
+    (0x06, 0x02, vec![0; 12])
+}
+
 /// BLE memory read: command 0x02/0x04, payload `[len, 0x7e, 0, 0, addr LE]`.
 /// The reply payload echoes `[len, 0, 0, 0, addr]`, then the data.
 pub fn ble_read_request(len: u8, addr: u32) -> Step {

@@ -11,13 +11,35 @@ use btleplug::api::{
 use btleplug::platform::{Manager, Peripheral, PeripheralId};
 use futures::StreamExt;
 use std::collections::HashSet;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long closing the app waits for controllers to turn off.
+const POWER_OFF_WAIT: Duration = Duration::from_secs(3);
 
-pub fn spawn(shared: Shared) {
+/// The running BLE worker.
+pub struct Ble {
+    quit: watch::Sender<bool>,
+    exited: std::sync::mpsc::Receiver<()>,
+}
+
+impl Ble {
+    /// Turns off the connected controllers and stops the worker, so they don't stay on looking
+    /// for a host that's gone. Blocks for at most `POWER_OFF_WAIT`.
+    pub fn power_off(&self) {
+        self.quit.send_replace(true);
+        if let Err(RecvTimeoutError::Timeout) = self.exited.recv_timeout(POWER_OFF_WAIT) {
+            log::warn!("Bluetooth controllers didn't turn off in time");
+        }
+    }
+}
+
+pub fn spawn(shared: Shared) -> Ble {
+    let (quit, quit_rx) = watch::channel(false);
+    let (exited_tx, exited) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("ble".into())
         .spawn(move || {
@@ -28,16 +50,19 @@ pub fn spawn(shared: Shared) {
                 .build()
                 .expect("tokio runtime");
             rt.block_on(async {
-                loop {
-                    if let Err(e) = run(&shared).await {
+                let mut quit = quit_rx;
+                while !*quit.borrow() {
+                    if let Err(e) = run(&shared, quit.clone()).await {
                         shared.set_idle_status(Status::Error(format!("{e:#}")));
                         log::error!("{e:#}");
                     }
-                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    timeout(Duration::from_secs(3), quit.wait_for(|q| *q)).await.ok();
                 }
             });
+            exited_tx.send(()).ok();
         })
         .expect("spawn ble thread");
+    Ble { quit, exited }
 }
 
 /// From a session task to the worker loop.
@@ -47,18 +72,26 @@ enum Event {
     Ended(Slot, anyhow::Error),
 }
 
+/// Why a session should end.
+#[derive(Clone, Copy)]
+enum Stop {
+    Disconnect(&'static str),
+    /// The app is closing: turn the controller off first.
+    PowerOff,
+}
+
 /// A session task; dropping this asks it to disconnect.
 struct Running {
     slot: Slot,
     id: PeripheralId,
-    stop: watch::Sender<Option<&'static str>>,
+    stop: watch::Sender<Option<Stop>>,
 }
 
 impl Running {
-    fn stop(&self, reason: &'static str) {
+    fn stop(&self, why: Stop) {
         self.stop.send_if_modified(|r| {
             let first = r.is_none();
-            r.get_or_insert(reason);
+            r.get_or_insert(why);
             first
         });
     }
@@ -66,11 +99,12 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.stop("Bluetooth worker stopped");
+        self.stop(Stop::Disconnect("Bluetooth worker stopped"));
     }
 }
 
-async fn run(shared: &Shared) -> Result<()> {
+/// Runs until the app closes or Bluetooth fails.
+async fn run(shared: &Shared, mut quit: watch::Receiver<bool>) -> Result<()> {
     shared.set_idle_status(Status::Starting);
     let host_mac = host_bluetooth_mac().context("reading local Bluetooth adapter address (is Bluetooth on?)")?;
     log::info!("Local adapter {}", fmt_mac(host_mac));
@@ -175,7 +209,7 @@ async fn run(shared: &Shared) -> Result<()> {
                 }
                 Some(CentralEvent::DeviceDisconnected(id)) => {
                     if let Some(r) = running.iter().find(|r| r.id == id) {
-                        r.stop("controller disconnected");
+                        r.stop(Stop::Disconnect("controller disconnected"));
                     }
                 }
                 Some(_) => {}
@@ -208,8 +242,18 @@ async fn run(shared: &Shared) -> Result<()> {
                     f.idle(shared);
                 }
                 if usb_waiting {
-                    running.iter().for_each(|r| r.stop("wired controller connected; handing over to USB"));
+                    running.iter().for_each(|r| r.stop(Stop::Disconnect("wired controller connected; handing over to USB")));
                 }
+            }
+            _ = quit.wait_for(|q| *q) => {
+                running.iter().for_each(|r| r.stop(Stop::PowerOff));
+                while !running.is_empty() {
+                    if let Some(Event::Ended(slot, _)) = rx.recv().await {
+                        log::info!("{} turned off", slot.name());
+                        running.retain(|r| r.slot != slot);
+                    }
+                }
+                return Ok(());
             }
         }
     }
@@ -229,13 +273,20 @@ struct Session {
 }
 
 impl Session {
-    async fn run(self, mut stop: watch::Receiver<Option<&'static str>>) {
-        let error = tokio::select! {
+    async fn run(self, mut stop: watch::Receiver<Option<Stop>>) {
+        let (error, power_off) = tokio::select! {
             r = self.serve() => match r {
-                Err(e) => e,
+                Err(e) => (e, false),
             },
-            r = stop.wait_for(Option::is_some) => anyhow!(r.ok().and_then(|r| *r).unwrap_or("worker gone")),
+            r = stop.wait_for(Option::is_some) => match r.ok().and_then(|r| *r) {
+                Some(Stop::Disconnect(reason)) => (anyhow!(reason), false),
+                Some(Stop::PowerOff) => (anyhow!("app closing"), true),
+                None => (anyhow!("worker gone"), false),
+            },
         };
+        if power_off && let Err(e) = self.power_off().await {
+            log::warn!("{}: couldn't turn it off: {e:#}", self.slot.name());
+        }
         timeout(Duration::from_secs(3), self.peripheral.disconnect()).await.ok();
         self.tx.send(Event::Ended(self.slot, error)).ok();
     }
@@ -263,11 +314,7 @@ impl Session {
             }
             bail!("controller is missing expected GATT characteristics");
         };
-        let write_type = if write_char.properties.contains(CharPropFlags::WRITE) {
-            WriteType::WithResponse
-        } else {
-            WriteType::WithoutResponse
-        };
+        let write_type = write_type(&write_char);
 
         let (resp_tx, resp_rx) = mpsc::unbounded_channel();
         let (input_tx, mut input_rx) = mpsc::unbounded_channel();
@@ -351,6 +398,22 @@ impl Session {
             }
         }
     }
+
+    /// Sends the power-off command without waiting for a reply, as it has none.
+    async fn power_off(&self) -> Result<()> {
+        let chars = self.peripheral.characteristics();
+        // Not discovered yet if the session was still connecting.
+        let Some(c) = chars.iter().find(|c| c.uuid == p::COMMAND_WRITE_UUID) else { return Ok(()) };
+        let (cmd, sub, data) = p::power_off();
+        let frame = p::command(p::Transport::Ble, cmd, sub, &data);
+        timeout(COMMAND_TIMEOUT, self.peripheral.write(c, &frame, write_type(c))).await.context("timed out")??;
+        Ok(())
+    }
+}
+
+/// With a response where the controller allows it, so a write is known to have landed.
+fn write_type(c: &Characteristic) -> WriteType {
+    if c.properties.contains(CharPropFlags::WRITE) { WriteType::WithResponse } else { WriteType::WithoutResponse }
 }
 
 struct Commander<'a> {

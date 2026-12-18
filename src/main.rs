@@ -407,14 +407,15 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let (shared, changes) = Shared::new();
     detect_drivers(&shared);
-    ble::spawn(shared.clone());
+    let ble = ble::spawn(shared.clone());
     usb::spawn(shared.clone());
 
     gpui_platform::application().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx, _| {
+        cx.on_window_closed(move |cx, _| {
             if cx.windows().is_empty() {
                 // Never leave the real controller hidden once we stop reading it.
                 hidhide::shutdown();
+                ble.power_off();
                 cx.quit();
             }
         })
