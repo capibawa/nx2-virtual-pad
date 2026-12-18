@@ -174,9 +174,6 @@ pub fn usb_init() -> Vec<Step> {
         (0x11, 0x01, vec![]),
         vibration_setup(PRO_CONTROLLER2_PID),
         (0x0c, 0x04, vec![0x27, 0, 0, 0]),
-        // SDL labels the second "enable rumble"; the first is unknown but precedes it there.
-        (0x01, 0x0c, vec![]),
-        (0x01, 0x01, vec![]),
         (0x09, 0x07, player_leds(1)),
         (0x03, 0x0a, vec![REPORT_COMMON, 0, 0, 0]),
         (0x03, 0x0d, vec![0x01, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
