@@ -521,11 +521,13 @@ fn main() {
         );
     }
     let ble = ble::spawn(shared.clone());
-    usb::spawn(shared.clone());
+    let usb = usb::spawn(shared.clone());
 
     gpui_platform::application().run(move |cx: &mut App| {
         cx.on_window_closed(move |cx, _| {
             if cx.windows().is_empty() {
+                // First, so the wired session can't hide the controller again after the line below.
+                usb.shut_down();
                 // Never leave the real controller hidden once we stop reading it.
                 hidhide::shutdown();
                 ble.power_off();

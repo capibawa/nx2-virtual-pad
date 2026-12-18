@@ -99,6 +99,11 @@ pub fn ble_init(pid: u16) -> Vec<Step> {
     steps
 }
 
+/// Every player LED off: what a controller shows with no host driving it.
+pub fn leds_off() -> Step {
+    (0x09, 0x07, vec![0; 8])
+}
+
 fn player_leds(player: u8) -> Vec<u8> {
     let mut d = vec![0u8; 8];
     d[0] = (1u8 << (player.clamp(1, 4) - 1)) & 0x0f;

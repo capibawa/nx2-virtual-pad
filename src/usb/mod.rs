@@ -11,7 +11,10 @@ use crate::state::{Shared, Status, Tone};
 use anyhow::{Result, anyhow, bail};
 use hidapi::{HidApi, HidDevice};
 use std::ffi::CString;
-use std::thread;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW,
@@ -22,11 +25,36 @@ use winusb::WinUsb;
 
 const POLL: Duration = Duration::from_secs(1);
 const STALL: Duration = Duration::from_secs(3);
+/// How long closing the app waits for the wired session to end.
+const QUIT_WAIT: Duration = Duration::from_secs(1);
 
-pub fn spawn(shared: Shared) {
-    thread::Builder::new()
+/// The running wired worker.
+pub struct Usb {
+    quit: Arc<AtomicBool>,
+    thread: Thread,
+    exited: mpsc::Receiver<()>,
+}
+
+impl Usb {
+    /// Ends the wired session with the controller's LEDs off, so it doesn't look connected to
+    /// an app that's gone, and stops the worker. Blocks for at most `QUIT_WAIT`.
+    pub fn shut_down(&self) {
+        self.quit.store(true, Ordering::Relaxed);
+        self.thread.unpark();
+        if let Err(RecvTimeoutError::Timeout) = self.exited.recv_timeout(QUIT_WAIT) {
+            log::warn!("Wired session didn't end in time");
+        }
+    }
+}
+
+pub fn spawn(shared: Shared) -> Usb {
+    let quit = Arc::new(AtomicBool::new(false));
+    let (exited_tx, exited) = mpsc::channel();
+    let q = quit.clone();
+    let worker = thread::Builder::new()
         .name("usb".into())
         .spawn(move || {
+            let quit = &*q;
             let mut api = match HidApi::new() {
                 Ok(a) => a,
                 Err(e) => {
@@ -40,7 +68,7 @@ pub fn spawn(shared: Shared) {
             let mut found: Option<Found> = None;
             // A device that failed before sending input is skipped until it is unplugged.
             let mut failed: Option<CString> = None;
-            loop {
+            while !quit.load(Ordering::Relaxed) {
                 let present =
                     pro_hid_interfaces().inspect_err(|e| log::warn!("listing HID interfaces failed: {e:#}")).ok();
                 if present.is_none() || present != seen {
@@ -52,17 +80,20 @@ pub fn spawn(shared: Shared) {
                     }
                 }
                 if let Some(dev) = found.as_ref().filter(|f| failed.as_ref() != Some(&f.path))
-                    && let Err(end) = session(&api, dev, &shared)
+                    && let Err(end) = session(&api, dev, &shared, quit)
                 {
                     log::info!("Wired session ended: {:#}", end.error);
                     if !end.got_input {
                         failed = Some(dev.path.clone());
                     }
                 }
-                thread::sleep(POLL);
+                // `shut_down` unparks this early.
+                thread::park_timeout(POLL);
             }
+            exited_tx.send(()).ok();
         })
         .expect("spawn usb thread");
+    Usb { quit, thread: worker.thread().clone(), exited }
 }
 
 struct Found {
@@ -124,10 +155,14 @@ fn instance_id(path: &str) -> String {
     s.replace('#', r"\").to_uppercase()
 }
 
-fn session(api: &HidApi, found: &Found, shared: &Shared) -> Result<(), SessionEnd> {
+fn session(api: &HidApi, found: &Found, shared: &Shared, quit: &AtomicBool) -> Result<(), SessionEnd> {
     // Waits for a Bluetooth session to hand over. Declared first so it is released last,
     // after the virtual pad and the HidHide state below are gone.
     let _claim = shared.claim_usb();
+    if quit.load(Ordering::Relaxed) {
+        // The app closed while this waited for the handover.
+        return Err(end(anyhow!("app closing"), false));
+    }
     shared.set_status(Status::Connecting("Wired: initializing".into()));
     log::info!("Wired Pro Controller 2 found");
     let dev = api.open_path(&found.path).map_err(|e| end(anyhow!("opening HID device: {e}"), false))?;
@@ -150,7 +185,11 @@ fn session(api: &HidApi, found: &Found, shared: &Shared) -> Result<(), SessionEn
     log::info!("Connected over USB ({})", chan.name());
 
     let mut cloak = Cloak { instance: found.instance.clone(), failed: false };
-    let result = read_loop(&dev, &mut chan, &mut feed, &mut cloak, shared);
+    let result = read_loop(&dev, &mut chan, &mut feed, &mut cloak, shared, quit);
+    if quit.load(Ordering::Relaxed) {
+        // A cable keeps the controller on, so it would otherwise show player 1 with no app.
+        chan.run(&dev, vec![p::leds_off()]);
+    }
     cloak.set(false, shared);
     result
 }
@@ -161,6 +200,7 @@ fn read_loop(
     feed: &mut Feed,
     cloak: &mut Cloak,
     shared: &Shared,
+    quit: &AtomicBool,
 ) -> Result<(), SessionEnd> {
     let mut got_input = false;
     let mut full_report = false;
@@ -171,6 +211,9 @@ fn read_loop(
     let mut rumble = RumblePacer::default();
     let mut buf = [0u8; 64];
     loop {
+        if quit.load(Ordering::Relaxed) {
+            return Err(end(anyhow!("app closing"), got_input));
+        }
         // Input arrives every few ms, often enough to pace rumble from here.
         let want = *shared.rumble.borrow();
         if let Some((r, seq)) = rumble.poll(want, Instant::now()) {
@@ -255,7 +298,12 @@ impl Channel {
     }
 
     fn startup(&mut self, dev: &HidDevice) {
-        for (c, s, data) in p::usb_init() {
+        self.run(dev, p::usb_init());
+    }
+
+    /// Sends each step, logging any that fails and carrying on.
+    fn run(&mut self, dev: &HidDevice, steps: Vec<p::Step>) {
+        for (c, s, data) in steps {
             let r = match self {
                 Channel::WinUsb(w) => send(w, c, s, &data).map(drop),
                 Channel::Hid => {
@@ -266,7 +314,7 @@ impl Channel {
                 }
             };
             if let Err(e) = r {
-                log::warn!("usb init {c:02x}:{s:02x} failed: {e:#}");
+                log::warn!("usb command {c:02x}:{s:02x} failed: {e:#}");
             }
             thread::sleep(Duration::from_millis(20));
         }
