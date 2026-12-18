@@ -283,16 +283,20 @@ pub fn rumble_report(t: Transport, pid: u16, r: Rumble, seq: u8) -> Vec<u8> {
 /// the stronger of the two actuators in each band. Only blocks in `rumble_report`'s format
 /// (`0x5_` header, one sample) are read, and their frequencies are dropped. `None` if no
 /// block is in that format.
+///
+/// Amplitudes aren't capped at `RUMBLE_MAX`: the game chose them for this controller, as
+/// it would for a real one. The cap is for strengths converted from other pads' motors.
 pub fn parse_rumble_report(report: &[u8]) -> Option<Rumble> {
     let blocks = match report {
         [HID_OUTPUT_REPORT, rest @ ..] if rest.len() >= 0x20 => [&rest[..0x10], &rest[0x10..0x20]],
         _ => return None,
     };
-    let samples: Vec<u64> = blocks.iter().filter(|b| b[0] >> 4 == 0x5).map(|b| le_uint(&b[1..6])).collect();
     let amp = |v: u64, shift: u32| (((v >> shift) & 0x3ff) << 6) as u16;
-    samples
+    blocks
         .iter()
-        .map(|&v| Rumble { low: amp(v, 30), high: amp(v, 10) })
+        .filter(|b| b[0] >> 4 == 0x5)
+        .map(|b| le_uint(&b[1..6]))
+        .map(|v| Rumble { low: amp(v, 30), high: amp(v, 10) })
         .reduce(|a, b| Rumble { low: a.low.max(b.low), high: a.high.max(b.high) })
 }
 

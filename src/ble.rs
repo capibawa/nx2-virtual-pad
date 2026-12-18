@@ -2,7 +2,7 @@
 //! feeds them into a single virtual pad: a Pro Controller 2, or a Joy-Con 2 pair or single.
 
 use crate::pipeline::{Feed, Slot};
-use crate::protocol::{self as p, InputReport, RumblePacer, StickCalibration};
+use crate::protocol::{self as p, InputReport, Rumble, RumblePacer, StickCalibration};
 use crate::state::{Claim, Shared, Status, Tone};
 use anyhow::{Context, Result, anyhow, bail};
 use btleplug::api::{
@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, timeout, timeout_at};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 /// With no input for this long, check the controller is still connected.
@@ -45,6 +45,7 @@ pub fn spawn(shared: Shared) -> Ble {
     std::thread::Builder::new()
         .name("ble".into())
         .spawn(move || {
+            let _exited = exited_tx;
             // One worker per controller of the largest set, a Joy-Con pair.
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -61,7 +62,6 @@ pub fn spawn(shared: Shared) -> Ble {
                     timeout(Duration::from_secs(3), quit.wait_for(|q| *q)).await.ok();
                 }
             });
-            exited_tx.send(()).ok();
         })
         .expect("spawn ble thread");
     Ble { quit, exited }
@@ -388,43 +388,21 @@ impl Session {
         peripheral.subscribe(&input_char).await.context("subscribing to input reports")?;
         tx.send(Event::Ready(slot, cal)).map_err(|_| anyhow!("worker gone"))?;
 
-        let mut rumble_rx = shared.rumble.subscribe();
-        let mut pacer = RumblePacer::default();
-        // Rumble writes are failing; logged once until one succeeds.
-        let mut rumble_failing = false;
-        let mut last_input = Instant::now();
+        let _rumble = vibration
+            .map(|v| AbortOnDrop(tokio::spawn(send_rumble(peripheral.clone(), v, slot, shared.rumble.subscribe()))));
+
         loop {
-            let want = *rumble_rx.borrow_and_update();
-            if let Some(vib) = &vibration
-                && let Some((r, seq)) = pacer.poll(want, Instant::now().into_std())
-            {
-                let report = p::rumble_report(p::Transport::Ble, slot.pid(), r, seq);
-                match peripheral.write(vib, &report, WriteType::WithoutResponse).await {
-                    Ok(()) => rumble_failing = false,
-                    Err(e) if !rumble_failing => {
-                        rumble_failing = true;
-                        log::warn!("{}: rumble write failed: {e}", slot.name());
-                    }
-                    Err(_) => {}
-                }
-            }
-            // While rumbling, wake to resend it even if nothing else happens.
-            let due = pacer.next_due().map(Instant::from_std);
-            tokio::select! {
-                data = input_rx.recv() => {
-                    let data = data.ok_or_else(|| anyhow!("notification stream closed"))?;
-                    last_input = Instant::now();
+            match timeout(INPUT_STALL, input_rx.recv()).await {
+                Ok(Some(data)) => {
                     if let Some(r) = InputReport::parse(&data) {
                         tx.send(Event::Report(slot, r)).map_err(|_| anyhow!("worker gone"))?;
                     }
                 }
-                changed = rumble_rx.changed() => changed.map_err(|_| anyhow!("rumble channel closed"))?,
-                _ = sleep_until(due.unwrap_or(last_input)), if due.is_some() => {}
-                _ = sleep_until(last_input + INPUT_STALL) => {
+                Ok(None) => bail!("notification stream closed"),
+                Err(_) => {
                     if !peripheral.is_connected().await.unwrap_or(false) {
                         bail!("controller disconnected");
                     }
-                    last_input = Instant::now();
                 }
             }
         }
@@ -439,6 +417,40 @@ impl Session {
         let frame = p::command(p::Transport::Ble, cmd, sub, &data);
         timeout(COMMAND_TIMEOUT, self.peripheral.write(c, &frame, write_type(c))).await.context("timed out")??;
         Ok(())
+    }
+}
+
+/// Sends the rumble wanted to one controller, at the pacer's times, until the session aborts it.
+async fn send_rumble(
+    peripheral: Peripheral,
+    vibration: Characteristic,
+    slot: Slot,
+    mut wanted: watch::Receiver<Rumble>,
+) {
+    let mut pacer = RumblePacer::default();
+    // Writes are failing; logged once until one succeeds.
+    let mut failing = false;
+    loop {
+        let want = *wanted.borrow_and_update();
+        if let Some((r, seq)) = pacer.poll(want, std::time::Instant::now()) {
+            let report = p::rumble_report(p::Transport::Ble, slot.pid(), r, seq);
+            match peripheral.write(&vibration, &report, WriteType::WithoutResponse).await {
+                Ok(()) => failing = false,
+                Err(e) if !failing => {
+                    failing = true;
+                    log::warn!("{}: rumble write failed: {e}", slot.name());
+                }
+                Err(_) => {}
+            }
+        }
+        // While rumbling, wake to resend it even if the rumble wanted doesn't change.
+        let changed = match pacer.next_due() {
+            Some(due) => timeout_at(Instant::from_std(due), wanted.changed()).await.unwrap_or(Ok(())),
+            None => wanted.changed().await,
+        };
+        if changed.is_err() {
+            return; // the app is closing
+        }
     }
 }
 

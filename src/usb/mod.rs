@@ -11,10 +11,8 @@ use crate::state::{Shared, Status, Tone};
 use anyhow::{Result, anyhow, bail};
 use hidapi::{HidApi, HidDevice};
 use std::ffi::CString;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::thread::{self, Thread};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW,
@@ -30,31 +28,45 @@ const QUIT_WAIT: Duration = Duration::from_secs(1);
 
 /// The running wired worker.
 pub struct Usb {
-    quit: Arc<AtomicBool>,
-    thread: Thread,
+    /// Dropped to ask the worker to stop.
+    stop: Option<mpsc::Sender<()>>,
+    /// Disconnects when the worker exits.
     exited: mpsc::Receiver<()>,
 }
 
 impl Usb {
     /// Ends the wired session with the controller's LEDs off, so it doesn't look connected to
     /// an app that's gone, and stops the worker. Blocks for at most `QUIT_WAIT`.
-    pub fn shut_down(&self) {
-        self.quit.store(true, Ordering::Relaxed);
-        self.thread.unpark();
+    pub fn shut_down(&mut self) {
+        self.stop.take();
         if let Err(RecvTimeoutError::Timeout) = self.exited.recv_timeout(QUIT_WAIT) {
             log::warn!("Wired session didn't end in time");
         }
     }
 }
 
+/// The worker's side of `Usb::shut_down`.
+struct Stop(mpsc::Receiver<()>);
+
+impl Stop {
+    fn requested(&self) -> bool {
+        matches!(self.0.try_recv(), Err(TryRecvError::Disconnected))
+    }
+
+    /// Waits `d`, or less if a stop is requested.
+    fn sleep(&self, d: Duration) {
+        let _ = self.0.recv_timeout(d);
+    }
+}
+
 pub fn spawn(shared: Shared) -> Usb {
-    let quit = Arc::new(AtomicBool::new(false));
-    let (exited_tx, exited) = mpsc::channel();
-    let q = quit.clone();
-    let worker = thread::Builder::new()
+    let (stop_tx, stop) = mpsc::channel();
+    let (exited_tx, exited) = mpsc::channel::<()>();
+    thread::Builder::new()
         .name("usb".into())
         .spawn(move || {
-            let quit = &*q;
+            let _exited = exited_tx;
+            let stop = Stop(stop);
             let mut api = match HidApi::new() {
                 Ok(a) => a,
                 Err(e) => {
@@ -68,7 +80,7 @@ pub fn spawn(shared: Shared) -> Usb {
             let mut found: Option<Found> = None;
             // A device that failed before sending input is skipped until it is unplugged.
             let mut failed: Option<CString> = None;
-            while !quit.load(Ordering::Relaxed) {
+            while !stop.requested() {
                 let present =
                     pro_hid_interfaces().inspect_err(|e| log::warn!("listing HID interfaces failed: {e:#}")).ok();
                 if present.is_none() || present != seen {
@@ -80,20 +92,18 @@ pub fn spawn(shared: Shared) -> Usb {
                     }
                 }
                 if let Some(dev) = found.as_ref().filter(|f| failed.as_ref() != Some(&f.path))
-                    && let Err(end) = session(&api, dev, &shared, quit)
+                    && let Err(end) = session(&api, dev, &shared, &stop)
                 {
                     log::info!("Wired session ended: {:#}", end.error);
                     if !end.got_input {
                         failed = Some(dev.path.clone());
                     }
                 }
-                // `shut_down` unparks this early.
-                thread::park_timeout(POLL);
+                stop.sleep(POLL);
             }
-            exited_tx.send(()).ok();
         })
         .expect("spawn usb thread");
-    Usb { quit, thread: worker.thread().clone(), exited }
+    Usb { stop: Some(stop_tx), exited }
 }
 
 struct Found {
@@ -155,14 +165,11 @@ fn instance_id(path: &str) -> String {
     s.replace('#', r"\").to_uppercase()
 }
 
-fn session(api: &HidApi, found: &Found, shared: &Shared, quit: &AtomicBool) -> Result<(), SessionEnd> {
+/// Runs until the controller fails (`Err`) or a stop is requested (`Ok`).
+fn session(api: &HidApi, found: &Found, shared: &Shared, stop: &Stop) -> Result<(), SessionEnd> {
     // Waits for a Bluetooth session to hand over. Declared first so it is released last,
     // after the virtual pad and the HidHide state below are gone.
     let _claim = shared.claim_usb();
-    if quit.load(Ordering::Relaxed) {
-        // The app closed while this waited for the handover.
-        return Err(end(anyhow!("app closing"), false));
-    }
     shared.set_status(Status::Connecting("Wired: initializing".into()));
     log::info!("Wired Pro Controller 2 found");
     let dev = api.open_path(&found.path).map_err(|e| end(anyhow!("opening HID device: {e}"), false))?;
@@ -185,8 +192,8 @@ fn session(api: &HidApi, found: &Found, shared: &Shared, quit: &AtomicBool) -> R
     log::info!("Connected over USB ({})", chan.name());
 
     let mut cloak = Cloak { instance: found.instance.clone(), failed: false };
-    let result = read_loop(&dev, &mut chan, &mut feed, &mut cloak, shared, quit);
-    if quit.load(Ordering::Relaxed) {
+    let result = read_loop(&dev, &mut chan, &mut feed, &mut cloak, shared, stop);
+    if result.is_ok() {
         // A cable keeps the controller on, so it would otherwise show player 1 with no app.
         chan.run(&dev, vec![p::leds_off()]);
     }
@@ -200,7 +207,7 @@ fn read_loop(
     feed: &mut Feed,
     cloak: &mut Cloak,
     shared: &Shared,
-    quit: &AtomicBool,
+    stop: &Stop,
 ) -> Result<(), SessionEnd> {
     let mut got_input = false;
     let mut full_report = false;
@@ -211,8 +218,8 @@ fn read_loop(
     let mut rumble = RumblePacer::default();
     let mut buf = [0u8; 64];
     loop {
-        if quit.load(Ordering::Relaxed) {
-            return Err(end(anyhow!("app closing"), got_input));
+        if stop.requested() {
+            return Ok(());
         }
         // Input arrives every few ms, often enough to pace rumble from here.
         let want = *shared.rumble.borrow();

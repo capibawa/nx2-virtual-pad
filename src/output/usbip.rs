@@ -16,7 +16,7 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -68,19 +68,19 @@ struct Shared {
     updated: Condvar,
     running: AtomicBool,
     client: Mutex<Option<TcpStream>>,
-    /// Taken (and so turned off) when the pad unplugs; the server may outlive it briefly,
-    /// and must not switch rumble back on after that.
-    rumble: Mutex<Option<RumbleOut>>,
+    /// The pad's `RumbleOut`. The server may briefly outlive the pad, so it only borrows it:
+    /// whoever lets go last turns rumble off, after any rumble the server set.
+    rumble: Weak<RumbleOut>,
 }
 
 impl Shared {
-    fn new(rumble: RumbleOut) -> Arc<Self> {
+    fn new(rumble: Weak<RumbleOut>) -> Arc<Self> {
         Arc::new(Self {
             input: Mutex::default(),
             updated: Condvar::new(),
             running: AtomicBool::new(true),
             client: Mutex::default(),
-            rumble: Mutex::new(Some(rumble)),
+            rumble,
         })
     }
 
@@ -95,6 +95,7 @@ pub struct NativePad {
     shared: Arc<Shared>,
     /// Resolves to the vhci port usbip-win2 attached us to, for an exact detach.
     attach: Option<thread::JoinHandle<Option<u32>>>,
+    _rumble: Arc<RumbleOut>,
 }
 
 impl NativePad {
@@ -105,11 +106,12 @@ impl NativePad {
         detach_ours();
         let listener = bind_with_retry().with_context(|| format!("binding USB/IP server on {HOST}:{PORT}"))?;
         listener.set_nonblocking(true)?;
-        let shared = Shared::new(rumble);
+        let rumble = Arc::new(rumble);
+        let shared = Shared::new(Arc::downgrade(&rumble));
         let s = shared.clone();
         thread::Builder::new().name("usbip".into()).spawn(move || serve(listener, s))?;
         let attach = thread::Builder::new().name("usbip-attach".into()).spawn(attach)?;
-        Ok(Self { shared, attach: Some(attach) })
+        Ok(Self { shared, attach: Some(attach), _rumble: rumble })
     }
 }
 
@@ -151,7 +153,6 @@ fn attach() -> Option<u32> {
 
 impl Drop for NativePad {
     fn drop(&mut self) {
-        self.shared.rumble.lock().unwrap().take();
         self.shared.running.store(false, Ordering::Relaxed);
         if let Some(c) = self.shared.client.lock().unwrap().take() {
             let _ = c.shutdown(Shutdown::Both);
@@ -487,7 +488,7 @@ impl<'a> Connection<'a> {
     fn rumble(&mut self, report: &[u8]) {
         match p::parse_rumble_report(report) {
             Some(r) => {
-                if let Some(out) = self.s.rumble.lock().unwrap().as_ref() {
+                if let Some(out) = self.s.rumble.upgrade() {
                     out.set(r);
                 }
             }
@@ -628,7 +629,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let rumble = Arc::new(tokio::sync::watch::Sender::new(p::Rumble::default()));
-        let shared = Shared::new(RumbleOut::new(rumble.clone()));
+        let pad_rumble = Arc::new(RumbleOut::new(rumble.clone()));
+        let shared = Shared::new(Arc::downgrade(&pad_rumble));
         let s = shared.clone();
         thread::spawn(move || serve(listener, s));
 
@@ -687,7 +689,7 @@ mod tests {
         let report = p::rumble_report(p::Transport::Usb, p::PRO_CONTROLLER2_PID, r, 0);
         urb(&mut c, 0, 1, [0; 8], report.len() as u32, &report);
         assert_eq!(*rumble.borrow(), r);
-        shared.rumble.lock().unwrap().take();
+        drop(pad_rumble);
         assert!(rumble.borrow().is_off(), "unplugging stops rumble");
         urb(&mut c, 0, 1, [0; 8], report.len() as u32, &report);
         assert!(rumble.borrow().is_off(), "and a late report can't restart it");

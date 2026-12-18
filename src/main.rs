@@ -521,7 +521,7 @@ fn main() {
         );
     }
     let ble = ble::spawn(shared.clone());
-    let usb = usb::spawn(shared.clone());
+    let mut usb = usb::spawn(shared.clone());
 
     gpui_platform::application().run(move |cx: &mut App| {
         cx.on_window_closed(move |cx, _| {
