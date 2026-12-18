@@ -4,8 +4,13 @@
 use crate::output::{self, OutputMode, PadInput, VirtualPad};
 use crate::protocol::{self as p, InputReport, StickCalibration, buttons as b};
 use crate::state::{Connected, Shared, Status, Tone};
+use std::thread;
+use std::time::Duration;
 
 const STICK_DEADZONE: f32 = 0.03;
+/// Pause between unplugging the old virtual pad and plugging in the new one. Chromium needed
+/// 50 ms on a DualSense/DualShock 4 swap; the rest covers games that poll less often.
+const REPLUG_GAP: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
@@ -242,7 +247,11 @@ impl PadSlot {
         if self.mode == Some(want) {
             return;
         }
-        self.pad = None; // unplug the old device before creating the new one
+        // A consumer that sees the old pad leave and the new one arrive in the same poll assigns
+        // the new one before it frees the old slot, so the pad would show up as gamepad 2.
+        if self.pad.take().is_some() {
+            thread::sleep(REPLUG_GAP);
+        }
         self.mode = Some(want);
         match output::create(want) {
             Ok(p) => {
