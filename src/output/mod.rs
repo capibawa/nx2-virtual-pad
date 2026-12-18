@@ -106,7 +106,7 @@ pub fn create(mode: OutputMode, rumble: RumbleOut) -> Result<Box<dyn VirtualPad>
     Ok(match mode {
         OutputMode::Native => Box::new(usbip::NativePad::plug_in()?),
         OutputMode::Xbox => Box::new(winuhid::XboxPad::plug_in(rumble)?),
-        OutputMode::DualShock4 => Box::new(winuhid::PsPad::dualshock4()?),
-        OutputMode::DualSense => Box::new(winuhid::PsPad::dualsense()?),
+        OutputMode::DualShock4 => Box::new(winuhid::PsPad::dualshock4(rumble)?),
+        OutputMode::DualSense => Box::new(winuhid::PsPad::dualsense(rumble)?),
     })
 }

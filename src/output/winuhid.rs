@@ -15,7 +15,12 @@ unsafe extern "C" {
     fn WinUHidXOneReportInput(pad: *mut c_void, report: *const XOneReport) -> i32;
     fn WinUHidXOneDestroy(pad: *mut c_void);
 
-    fn WinUHidPS4Create(info: *const c_void, ff: *const c_void, led: *const c_void, ctx: *mut c_void) -> *mut c_void;
+    fn WinUHidPS4Create(
+        info: *const Ps4Info,
+        rumble: Option<PsRumbleCallback>,
+        led: *const c_void,
+        ctx: *const c_void,
+    ) -> *mut c_void;
     fn WinUHidPS4InitializeInputReport(report: *mut PsReport);
     fn WinUHidPS4SetHatState(report: *mut PsReport, hat_x: i32, hat_y: i32);
     fn WinUHidPS4ReportInput(pad: *mut c_void, report: *const PsReport) -> i32;
@@ -23,12 +28,12 @@ unsafe extern "C" {
 
     fn WinUHidPS5Create(
         info: *const c_void,
-        rumble: *const c_void,
+        rumble: Option<PsRumbleCallback>,
         lightbar: *const c_void,
         player_led: *const c_void,
         trigger: *const c_void,
         mic_led: *const c_void,
-        ctx: *mut c_void,
+        ctx: *const c_void,
     ) -> *mut c_void;
     fn WinUHidPS5InitializeInputReport(report: *mut PsReport);
     fn WinUHidPS5SetHatState(report: *mut PsReport, hat_x: i32, hat_y: i32);
@@ -63,6 +68,18 @@ fn reported(ok: i32) -> Result<()> {
         bail!("WinUHid input report failed: {}", std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// The callback context for a pad's boxed `RumbleOut`. The pad keeps the box until its destroy
+/// call has stopped the thread that runs the callback.
+fn context(rumble: &RumbleOut) -> *const c_void {
+    (rumble as *const RumbleOut).cast()
+}
+
+/// # Safety
+/// `ctx` must come from `context` on a `RumbleOut` that is still alive.
+unsafe fn rumble_out<'a>(ctx: *const c_void) -> &'a RumbleOut {
+    unsafe { &*ctx.cast::<RumbleOut>() }
 }
 
 fn hat(b: u32) -> (i32, i32) {
@@ -101,14 +118,14 @@ type XOneFfCallback =
 
 /// The trigger motors have no counterpart on a Switch 2 controller.
 unsafe extern "C" fn xone_rumble(ctx: *const c_void, left: u8, right: u8, _: u8, _: u8) {
-    // SAFETY: `ctx` is the pad's boxed `RumbleOut`, which outlives the rumble thread.
-    let out = unsafe { &*ctx.cast::<RumbleOut>() };
+    // SAFETY: WinUHid passes back the context `XboxPad::plug_in` gave it.
+    let out = unsafe { rumble_out(ctx) };
     out.set(Rumble::from_motors(left as f32 / 100.0, right as f32 / 100.0));
 }
 
 pub struct XboxPad {
     handle: *mut c_void,
-    /// Callback context; freed after `handle`'s destroy has joined the rumble thread.
+    /// Callback context; freed after `handle`'s destroy has stopped the callbacks.
     _rumble: Box<RumbleOut>,
 }
 // WinUHid device handles are internally locked and usable from any thread.
@@ -118,8 +135,7 @@ impl XboxPad {
     pub fn plug_in(rumble: RumbleOut) -> Result<Self> {
         require_driver()?;
         let rumble = Box::new(rumble);
-        let ctx = (&*rumble as *const RumbleOut).cast();
-        let h = unsafe { WinUHidXOneCreate(std::ptr::null(), Some(xone_rumble), ctx) };
+        let h = unsafe { WinUHidXOneCreate(std::ptr::null(), Some(xone_rumble), context(&rumble)) };
         Ok(Self { handle: created(h, "Xbox One controller")?, _rumble: rumble })
     }
 }
@@ -263,26 +279,72 @@ static PS5: PsApi = PsApi {
     destroy: WinUHidPS5Destroy,
 };
 
+/// `WINUHID_PS4_FF_CB` / `WINUHID_PS5_RUMBLE_CB`: motor strengths 0..=255, called on
+/// WinUHid's event thread.
+type PsRumbleCallback = unsafe extern "C" fn(ctx: *const c_void, left: u8, right: u8);
+
+unsafe extern "C" fn ps_rumble(ctx: *const c_void, left: u8, right: u8) {
+    // SAFETY: WinUHid passes back the context `PsPad`'s constructor gave it.
+    let out = unsafe { rumble_out(ctx) };
+    out.set(Rumble::from_motors(left as f32 / 255.0, right as f32 / 255.0));
+}
+
+/// `WINUHID_PRESET_DEVICE_INFO` (vendor/winuhid/WinUHidDevs/WinUHidDevs.h).
+#[repr(C)]
+struct PresetDeviceInfo {
+    vendor_id: u16,
+    product_id: u16,
+    version_number: u16,
+    container_id: windows::core::GUID,
+    instance_id: *const u16,
+    hardware_ids: *const u16,
+}
+
+/// `WINUHID_PS4_GAMEPAD_INFO` (vendor/winuhid/WinUHidDevs/WinUHidPS4.h).
+#[repr(C)]
+struct Ps4Info {
+    basic: *const PresetDeviceInfo,
+    mac: [u8; 6],
+}
+
+/// A wired DualShock 4's HID version number. Chromium picks USB or Bluetooth rumble reports
+/// by it, and WinUHid's preset leaves it 0, which Chromium reads as Bluetooth: its rumble
+/// reports then go to report 0x11, which WinUHid ignores.
+const DS4_USB_VERSION: u16 = 0x0100;
+
 /// A virtual DualShock 4 or DualSense.
 pub struct PsPad {
     handle: *mut c_void,
     api: &'static PsApi,
+    /// Callback context; freed after `handle`'s destroy has stopped the callbacks.
+    _rumble: Box<RumbleOut>,
 }
 unsafe impl Send for PsPad {}
 
 impl PsPad {
-    pub fn dualshock4() -> Result<Self> {
+    pub fn dualshock4(rumble: RumbleOut) -> Result<Self> {
         require_driver()?;
-        let null = std::ptr::null();
-        let h = unsafe { WinUHidPS4Create(null, null, null, std::ptr::null_mut()) };
-        Ok(Self { handle: created(h, "DualShock 4")?, api: &PS4 })
+        let rumble = Box::new(rumble);
+        let basic = PresetDeviceInfo {
+            vendor_id: 0x054c,
+            product_id: 0x05c4,
+            version_number: DS4_USB_VERSION,
+            container_id: windows::core::GUID::zeroed(),
+            instance_id: std::ptr::null(),
+            hardware_ids: std::ptr::null(),
+        };
+        // An all-zero MAC, as WinUHid uses when given no info.
+        let info = Ps4Info { basic: &basic, mac: [0; 6] };
+        let h = unsafe { WinUHidPS4Create(&info, Some(ps_rumble), std::ptr::null(), context(&rumble)) };
+        Ok(Self { handle: created(h, "DualShock 4")?, api: &PS4, _rumble: rumble })
     }
 
-    pub fn dualsense() -> Result<Self> {
+    pub fn dualsense(rumble: RumbleOut) -> Result<Self> {
         require_driver()?;
+        let rumble = Box::new(rumble);
         let null = std::ptr::null();
-        let h = unsafe { WinUHidPS5Create(null, null, null, null, null, null, std::ptr::null_mut()) };
-        Ok(Self { handle: created(h, "DualSense")?, api: &PS5 })
+        let h = unsafe { WinUHidPS5Create(null, Some(ps_rumble), null, null, null, null, context(&rumble)) };
+        Ok(Self { handle: created(h, "DualSense")?, api: &PS5, _rumble: rumble })
     }
 }
 
