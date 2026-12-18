@@ -38,6 +38,20 @@ impl OutputMode {
         }
     }
 
+    /// Stable name for the settings file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Xbox => "xbox",
+            Self::DualShock4 => "dualshock4",
+            Self::DualSense => "dualsense",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.key() == key)
+    }
+
     pub fn to_u8(self) -> u8 {
         Self::ALL.iter().position(|m| *m == self).unwrap() as u8
     }

@@ -2,7 +2,10 @@
 
 use crate::output::OutputMode;
 use crate::pipeline::Slot;
+use crate::storage;
+use anyhow::{Result, anyhow, bail};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -63,7 +66,42 @@ pub struct Settings {
     hide_real: AtomicBool,
 }
 
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            positional: AtomicBool::new(true),
+            mode: AtomicU8::new(OutputMode::Xbox.to_u8()),
+            hide_real: AtomicBool::new(true),
+        }
+    }
+}
+
 impl Settings {
+    /// Reads `key=value` lines as `to_text` writes them; missing keys keep their defaults.
+    pub fn parse(text: &str) -> Result<Self> {
+        let s = Self::default();
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let (key, value) = line.split_once('=').ok_or_else(|| anyhow!("expected key=value, got {line:?}"))?;
+            let (key, value) = (key.trim(), value.trim());
+            let flag = || match value {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                _ => Err(anyhow!("{key}: expected true or false, got {value:?}")),
+            };
+            match key {
+                "mode" => s.set_mode(OutputMode::from_key(value).ok_or_else(|| anyhow!("unknown mode {value:?}"))?),
+                "positional" => s.positional.store(flag()?, Ordering::Relaxed),
+                "hide_real" => s.hide_real.store(flag()?, Ordering::Relaxed),
+                _ => bail!("unknown setting {key:?}"),
+            }
+        }
+        Ok(s)
+    }
+
+    pub fn to_text(&self) -> String {
+        format!("mode={}\npositional={}\nhide_real={}\n", self.mode().key(), self.positional(), self.hide_real())
+    }
+
     pub fn positional(&self) -> bool {
         self.positional.load(Ordering::Relaxed)
     }
@@ -110,22 +148,21 @@ pub struct Shared {
     inner: Arc<Mutex<Inner>>,
     owner: Arc<(Mutex<Ownership>, Condvar)>,
     pub settings: Arc<Settings>,
+    /// Where setting changes are saved; `None` if the file couldn't be read, so it isn't overwritten.
+    settings_file: Option<Arc<PathBuf>>,
     /// Signals the UI after every state change.
     changed: UnboundedSender<()>,
 }
 
 impl Shared {
     /// The receiver yields once per state change; the UI redraws on it.
-    pub fn new() -> (Self, UnboundedReceiver<()>) {
+    pub fn new(settings: Settings, settings_file: Option<PathBuf>) -> (Self, UnboundedReceiver<()>) {
         let (changed, changes) = unbounded();
         let shared = Self {
             inner: Arc::default(),
             owner: Arc::default(),
-            settings: Arc::new(Settings {
-                positional: AtomicBool::new(true),
-                mode: AtomicU8::new(OutputMode::Xbox.to_u8()),
-                hide_real: AtomicBool::new(true),
-            }),
+            settings: Arc::new(settings),
+            settings_file: settings_file.map(Arc::new),
             changed,
         };
         (shared, changes)
@@ -166,6 +203,16 @@ impl Shared {
                     }
                 });
             });
+        }
+    }
+
+    /// Applies a change from the UI and saves the settings.
+    pub fn change_settings(&self, f: impl FnOnce(&Settings)) {
+        f(&self.settings);
+        if let Some(path) = &self.settings_file
+            && let Err(e) = storage::write_settings(path, &self.settings.to_text())
+        {
+            self.notice(Tone::Warning, format!("Couldn't save settings: {e:#}"));
         }
     }
 
@@ -239,7 +286,7 @@ mod tests {
 
     #[test]
     fn usb_preempts_and_excludes_ble() {
-        let (s, _changes) = Shared::new();
+        let (s, _changes) = Shared::new(Settings::default(), None);
         let ble = s.try_claim_ble().expect("free at start");
         assert!(s.try_claim_ble().is_none());
 
@@ -260,5 +307,21 @@ mod tests {
         assert!(s.try_claim_ble().is_none(), "USB holds it now");
         usb.join().unwrap();
         assert!(s.try_claim_ble().is_some());
+    }
+
+    #[test]
+    fn settings_round_trip() {
+        let s = Settings::default();
+        s.set_mode(OutputMode::DualSense);
+        s.toggle_hide_real();
+        let read = Settings::parse(&s.to_text()).unwrap();
+        assert_eq!((read.mode(), read.positional(), read.hide_real()), (OutputMode::DualSense, true, false));
+
+        let partial = Settings::parse("mode = native\n").unwrap();
+        assert_eq!((partial.mode(), partial.positional()), (OutputMode::Native, true));
+
+        for bad in ["mode=gamecube", "positional=yes", "volume=3", "hide_real"] {
+            assert!(Settings::parse(bad).is_err(), "{bad}");
+        }
     }
 }

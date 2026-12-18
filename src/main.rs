@@ -6,8 +6,10 @@ mod output;
 mod pipeline;
 mod protocol;
 mod state;
+mod storage;
 mod usb;
 
+use anyhow::{Context as _, Result};
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
@@ -16,7 +18,8 @@ use gpui::{
 };
 use output::OutputMode;
 use pipeline::Slot;
-use state::{Connected, Notice, Shared, Status, Tone};
+use state::{Connected, Notice, Settings, Shared, Status, Tone};
+use std::path::PathBuf;
 
 const BG: u32 = 0x17181c;
 const GROUP: u32 = 0x222429;
@@ -123,7 +126,7 @@ impl MainView {
                     .when(!selected, |d| d.hover(|d| d.text_color(rgb(TEXT))))
                     .child(m.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.shared.settings.set_mode(m);
+                        this.shared.change_settings(|s| s.set_mode(m));
                         cx.notify();
                     }))
             }));
@@ -160,7 +163,7 @@ impl MainView {
                         settings.positional(),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.shared.settings.toggle_positional();
+                        this.shared.change_settings(Settings::toggle_positional);
                         cx.notify();
                     })),
                 )
@@ -174,7 +177,7 @@ impl MainView {
                 d.child(
                     toggle_row("hide", "Hide the wired controller from games", detail, settings.hide_real()).on_click(
                         cx.listener(|this, _, _, cx| {
-                            this.shared.settings.toggle_hide_real();
+                            this.shared.change_settings(Settings::toggle_hide_real);
                             cx.notify();
                         }),
                     ),
@@ -403,9 +406,31 @@ fn detect_drivers(shared: &Shared) {
     }
 }
 
+/// The saved settings, and where to save changes.
+fn load_settings() -> Result<(Settings, PathBuf)> {
+    let path = storage::settings_path()?;
+    let settings = match storage::read_settings(&path)? {
+        Some(text) => Settings::parse(&text).with_context(|| format!("in {}", path.display()))?,
+        None => Settings::default(),
+    };
+    Ok((settings, path))
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let (shared, changes) = Shared::new();
+    // Shown once the window is up.
+    let mut problems = Vec::new();
+    let (settings, settings_file) = match load_settings() {
+        Ok((s, path)) => (s, Some(path)),
+        Err(e) => {
+            problems.push(format!("Couldn't read settings, so changes won't be saved: {e:#}."));
+            (Settings::default(), None)
+        }
+    };
+    let (shared, changes) = Shared::new(settings, settings_file);
+    if !problems.is_empty() {
+        shared.notice(Tone::Warning, problems.join(" "));
+    }
     detect_drivers(&shared);
     let ble = ble::spawn(shared.clone());
     usb::spawn(shared.clone());

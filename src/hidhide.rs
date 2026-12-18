@@ -234,9 +234,7 @@ pub fn release_leftover() -> Option<String> {
 }
 
 fn state_file() -> Option<PathBuf> {
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("nx2-virtual-pad");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join("hidhide-hidden.txt"))
+    Some(crate::storage::data_dir().ok()?.join("hidhide-hidden.txt"))
 }
 
 fn record(instance: Option<&str>) {
