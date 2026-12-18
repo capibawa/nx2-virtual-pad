@@ -263,6 +263,23 @@ pub fn rumble_report(t: Transport, pid: u16, r: Rumble, seq: u8) -> Vec<u8> {
     report
 }
 
+/// The rumble in a wired Pro Controller output report, as a game sends it to our native pad:
+/// the stronger of the two actuators in each band. Only blocks in `rumble_report`'s format
+/// (`0x5_` header, one sample) are read, and their frequencies are dropped. `None` if no
+/// block is in that format.
+pub fn parse_rumble_report(report: &[u8]) -> Option<Rumble> {
+    let blocks = match report {
+        [HID_OUTPUT_REPORT, rest @ ..] if rest.len() >= 0x20 => [&rest[..0x10], &rest[0x10..0x20]],
+        _ => return None,
+    };
+    let samples: Vec<u64> = blocks.iter().filter(|b| b[0] >> 4 == 0x5).map(|b| le_uint(&b[1..6])).collect();
+    let amp = |v: u64, shift: u32| (((v >> shift) & 0x3ff) << 6) as u16;
+    samples
+        .iter()
+        .map(|&v| Rumble { low: amp(v, 30), high: amp(v, 10) })
+        .reduce(|a, b| Rumble { low: a.low.max(b.low), high: a.high.max(b.high) })
+}
+
 /// Decides when to send rumble: at once when it starts, then at most every
 /// `RUMBLE_INTERVAL`, repeating a held value, until a stop has been sent.
 #[derive(Default)]
@@ -552,6 +569,17 @@ mod tests {
         assert_eq!(&pro[2..7], r.sample());
         assert_eq!(pro[0x01..0x11], pro[0x11..0x21], "both actuators");
         assert!(pro[0x21..].iter().all(|&b| b == 0));
+
+        // Samples keep each amplitude's top 10 bits.
+        let quantized = Rumble { low: r.low & !0x3f, high: r.high & !0x3f };
+        assert_eq!(parse_rumble_report(&pro), Some(quantized));
+        let mut one_side = pro.clone();
+        one_side[0x11..0x21].fill(0);
+        one_side[0x01] = 0x5f;
+        assert_eq!(parse_rumble_report(&one_side), Some(quantized), "an unset block adds nothing");
+        one_side[0x01] = 0x40;
+        assert_eq!(parse_rumble_report(&one_side), None, "unknown sample format");
+        assert_eq!(parse_rumble_report(&pro[..0x20]), None);
 
         let joycon = rumble_report(Transport::Ble, JOYCON2_RIGHT_PID, r, 0);
         assert_eq!((joycon.len(), joycon[0], joycon[1]), (0x2a, 0x00, 0x50));

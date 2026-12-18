@@ -6,7 +6,7 @@
 //! interface for commands. SDL's Switch 2 driver only reads data back from flash reads,
 //! so other commands just get an acknowledgement.
 
-use super::{PadInput, VirtualPad};
+use super::{PadInput, RumbleOut, VirtualPad};
 use crate::protocol::{self as p, buttons as sw};
 use anyhow::{Context, Result, bail};
 use std::collections::VecDeque;
@@ -68,15 +68,19 @@ struct Shared {
     updated: Condvar,
     running: AtomicBool,
     client: Mutex<Option<TcpStream>>,
+    /// Taken (and so turned off) when the pad unplugs; the server may outlive it briefly,
+    /// and must not switch rumble back on after that.
+    rumble: Mutex<Option<RumbleOut>>,
 }
 
 impl Shared {
-    fn new() -> Arc<Self> {
+    fn new(rumble: RumbleOut) -> Arc<Self> {
         Arc::new(Self {
             input: Mutex::default(),
             updated: Condvar::new(),
             running: AtomicBool::new(true),
             client: Mutex::default(),
+            rumble: Mutex::new(Some(rumble)),
         })
     }
 
@@ -94,14 +98,14 @@ pub struct NativePad {
 }
 
 impl NativePad {
-    pub fn plug_in() -> Result<Self> {
+    pub fn plug_in(rumble: RumbleOut) -> Result<Self> {
         if !usbip_installed() {
             bail!("usbip-win2 not installed ({USBIP_EXE} missing)");
         }
         detach_ours();
         let listener = bind_with_retry().with_context(|| format!("binding USB/IP server on {HOST}:{PORT}"))?;
         listener.set_nonblocking(true)?;
-        let shared = Shared::new();
+        let shared = Shared::new(rumble);
         let s = shared.clone();
         thread::Builder::new().name("usbip".into()).spawn(move || serve(listener, s))?;
         let attach = thread::Builder::new().name("usbip-attach".into()).spawn(attach)?;
@@ -147,6 +151,7 @@ fn attach() -> Option<u32> {
 
 impl Drop for NativePad {
     fn drop(&mut self) {
+        self.shared.rumble.lock().unwrap().take();
         self.shared.running.store(false, Ordering::Relaxed);
         if let Some(c) = self.shared.client.lock().unwrap().take() {
             let _ = c.shutdown(Shutdown::Both);
@@ -368,6 +373,8 @@ struct Connection<'a> {
     /// Update count of the input last reported.
     reported: u64,
     counter: u32,
+    /// An unreadable output report was logged; don't log one per packet.
+    warned_rumble: bool,
 }
 
 fn be32(b: &[u8], at: usize) -> u32 {
@@ -376,7 +383,14 @@ fn be32(b: &[u8], at: usize) -> u32 {
 
 impl<'a> Connection<'a> {
     fn new(s: &'a Shared) -> Self {
-        Self { s, pending_bulk: VecDeque::new(), started: Instant::now(), reported: 0, counter: 0 }
+        Self {
+            s,
+            pending_bulk: VecDeque::new(),
+            started: Instant::now(),
+            reported: 0,
+            counter: 0,
+            warned_rumble: false,
+        }
     }
 
     /// Device list / import requests, then URB traffic once imported.
@@ -454,7 +468,10 @@ impl<'a> Connection<'a> {
         match (ep, direction == DIR_IN) {
             (0, _) => (0, control(setup)),
             (1, true) => (0, self.next_report().to_vec()),
-            (1, false) => (0, vec![]), // rumble: not forwarded
+            (1, false) => {
+                self.rumble(out);
+                (0, vec![])
+            }
             (2, true) => (0, self.pending_bulk.pop_front().unwrap_or_default()),
             (2, false) => {
                 if !out.is_empty() {
@@ -463,6 +480,25 @@ impl<'a> Connection<'a> {
                 (0, vec![])
             }
             _ => (-32, vec![]), // EPIPE
+        }
+    }
+
+    /// Forwards the rumble in an output report from the game.
+    fn rumble(&mut self, report: &[u8]) {
+        match p::parse_rumble_report(report) {
+            Some(r) => {
+                if let Some(out) = self.s.rumble.lock().unwrap().as_ref() {
+                    out.set(r);
+                }
+            }
+            None if !self.warned_rumble => {
+                self.warned_rumble = true;
+                log::warn!(
+                    "Ignoring output reports in an unknown format, starting {:02x?}",
+                    &report[..report.len().min(8)]
+                );
+            }
+            None => {}
         }
     }
 
@@ -591,7 +627,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
-        let shared = Shared::new();
+        let rumble = Arc::new(tokio::sync::watch::Sender::new(p::Rumble::default()));
+        let shared = Shared::new(RumbleOut::new(rumble.clone()));
         let s = shared.clone();
         thread::spawn(move || serve(listener, s));
 
@@ -644,6 +681,16 @@ mod tests {
         urb(&mut c, 0, 2, [0; 8], request.len() as u32, &request);
         let reply = urb(&mut c, 1, 2, [0; 8], 512, &[]);
         assert_eq!(&reply[16 + 2..16 + 2 + SERIAL.len()], SERIAL.as_bytes());
+
+        // A game's rumble, as SDL sends it on the interrupt OUT endpoint.
+        let r = p::Rumble { low: 0x4000, high: 0x2000 };
+        let report = p::rumble_report(p::Transport::Usb, p::PRO_CONTROLLER2_PID, r, 0);
+        urb(&mut c, 0, 1, [0; 8], report.len() as u32, &report);
+        assert_eq!(*rumble.borrow(), r);
+        shared.rumble.lock().unwrap().take();
+        assert!(rumble.borrow().is_off(), "unplugging stops rumble");
+        urb(&mut c, 0, 1, [0; 8], report.len() as u32, &report);
+        assert!(rumble.borrow().is_off(), "and a late report can't restart it");
 
         shared.running.store(false, Ordering::Relaxed);
     }
