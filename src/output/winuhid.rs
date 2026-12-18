@@ -177,23 +177,9 @@ struct PsLayout {
 const ACCEL_TO_PS: f32 = 8192.0 * 8.0 / 32767.0;
 const GYRO_TO_PS: f32 = 16.0 * 2000.0 / 32767.0;
 
-const PS4_LAYOUT: PsLayout = PsLayout {
-    face: 5,
-    shoulder: 6,
-    meta: 7,
-    lt: 8,
-    rt: 9,
-    gyro: 13,
-};
+const PS4_LAYOUT: PsLayout = PsLayout { face: 5, shoulder: 6, meta: 7, lt: 8, rt: 9, gyro: 13 };
 
-const PS5_LAYOUT: PsLayout = PsLayout {
-    lt: 5,
-    rt: 6,
-    face: 8,
-    shoulder: 9,
-    meta: 10,
-    gyro: 16,
-};
+const PS5_LAYOUT: PsLayout = PsLayout { lt: 5, rt: 6, face: 8, shoulder: 9, meta: 10, gyro: 16 };
 
 fn fill_ps(r: &mut PsReport, l: &PsLayout, i: &PadInput) {
     let b = i.buttons;

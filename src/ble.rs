@@ -22,7 +22,11 @@ pub fn spawn(shared: Shared) {
         .name("ble".into())
         .spawn(move || {
             // One worker per controller of the largest set, a Joy-Con pair.
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
             rt.block_on(async {
                 loop {
                     if let Err(e) = run(&shared).await {
@@ -324,7 +328,8 @@ impl Session {
             for (c, s, data) in p::ble_pairing(host_mac) {
                 cmd.send(c, s, &data).await.with_context(|| format!("pairing step {c:02x}:{s:02x}"))?;
             }
-            shared.notice(Tone::Info, format!("{} paired. Next time, just press any button to reconnect.", slot.name()));
+            shared
+                .notice(Tone::Info, format!("{} paired. Next time, just press any button to reconnect.", slot.name()));
         }
 
         peripheral.subscribe(&input_char).await.context("subscribing to input reports")?;

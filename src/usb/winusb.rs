@@ -3,14 +3,15 @@
 
 use anyhow::{Result, anyhow, bail};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_Device_IDW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS, DICS_FLAG_GLOBAL, DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE,
-    DIGCF_PRESENT, DIREG_DEV, HDEVINFO, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
-    SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces,
-    SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW, SetupDiOpenDevRegKey,
+    CM_Get_Device_IDW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS, DICS_FLAG_GLOBAL,
+    DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, DIREG_DEV, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
+    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW,
+    SetupDiOpenDevRegKey,
 };
 use windows::Win32::Devices::Usb::{
-    PIPE_TRANSFER_TIMEOUT, WINUSB_INTERFACE_HANDLE, WinUsb_FlushPipe, WinUsb_Free, WinUsb_Initialize,
-    WinUsb_ReadPipe, WinUsb_SetPipePolicy, WinUsb_WritePipe,
+    PIPE_TRANSFER_TIMEOUT, WINUSB_INTERFACE_HANDLE, WinUsb_FlushPipe, WinUsb_Free, WinUsb_Initialize, WinUsb_ReadPipe,
+    WinUsb_SetPipePolicy, WinUsb_WritePipe,
 };
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Storage::FileSystem::{
@@ -35,7 +36,8 @@ impl WinUsb {
     /// Opens the command interface of the same physical controller as the HID
     /// instance `hid_instance` (both are children of one composite USB device).
     pub fn open(hid_instance: &str) -> Result<Self> {
-        let composite = composite_of(hid_instance).ok_or_else(|| anyhow!("can't find the USB device for {hid_instance}"))?;
+        let composite =
+            composite_of(hid_instance).ok_or_else(|| anyhow!("can't find the USB device for {hid_instance}"))?;
         let paths = interface_paths(&composite);
         if paths.is_empty() {
             bail!("command interface not found (not bound to WinUSB?)");
@@ -179,7 +181,8 @@ fn interface_guids(key: HKEY) -> Vec<GUID> {
         let mut buf = [0u16; 1024];
         let mut len = (buf.len() * 2) as u32;
         let mut ty = REG_VALUE_TYPE::default();
-        let ok = unsafe { RegQueryValueExW(key, name, None, Some(&mut ty), Some(buf.as_mut_ptr().cast()), Some(&mut len)) };
+        let ok =
+            unsafe { RegQueryValueExW(key, name, None, Some(&mut ty), Some(buf.as_mut_ptr().cast()), Some(&mut len)) };
         if ok.is_err() {
             continue;
         }

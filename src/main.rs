@@ -85,11 +85,13 @@ impl MainView {
             return group().child(empty_state(title, detail));
         }
         let active = s.active.is_some();
-        let rows = group().children(s.controllers.iter().enumerate().map(|(i, c)| controller_row(c, active).when(i > 0, separator)));
+        let rows = group()
+            .children(s.controllers.iter().enumerate().map(|(i, c)| controller_row(c, active).when(i > 0, separator)));
         match s.controllers.as_slice() {
-            [c] if let Some(partner) = c.slot.partner() => rows.child(
-                caption_row(format!("Held sideways. Hold SYNC on the {} to use them as a pair.", partner.name())),
-            ),
+            [c] if let Some(partner) = c.slot.partner() => rows.child(caption_row(format!(
+                "Held sideways. Hold SYNC on the {} to use them as a pair.",
+                partner.name()
+            ))),
             _ => rows,
         }
     }
@@ -99,25 +101,32 @@ impl MainView {
         let mode = settings.mode();
         let ready = |m| if m == OutputMode::Native { s.usbip } else { s.winuhid };
 
-        let modes = div().flex().p(px(SEGMENT_INSET)).rounded(px(RADIUS)).bg(rgb(BG)).children(OutputMode::ALL.map(|m| {
-            let selected = m == mode;
-            div()
-                .id(("mode", m.to_u8() as usize))
-                .flex_1()
-                .flex()
-                .justify_center()
-                .py_1()
-                .rounded(px(SEGMENT_RADIUS))
-                .cursor_pointer()
-                .text_color(rgb(if selected { TEXT } else if ready(m) { MUTED } else { FAINT }))
-                .when(selected, |d| d.bg(rgb(BORDER)).font_weight(FontWeight::SEMIBOLD))
-                .when(!selected, |d| d.hover(|d| d.text_color(rgb(TEXT))))
-                .child(m.label())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.shared.settings.set_mode(m);
-                    cx.notify();
-                }))
-        }));
+        let modes =
+            div().flex().p(px(SEGMENT_INSET)).rounded(px(RADIUS)).bg(rgb(BG)).children(OutputMode::ALL.map(|m| {
+                let selected = m == mode;
+                div()
+                    .id(("mode", m.to_u8() as usize))
+                    .flex_1()
+                    .flex()
+                    .justify_center()
+                    .py_1()
+                    .rounded(px(SEGMENT_RADIUS))
+                    .cursor_pointer()
+                    .text_color(rgb(if selected {
+                        TEXT
+                    } else if ready(m) {
+                        MUTED
+                    } else {
+                        FAINT
+                    }))
+                    .when(selected, |d| d.bg(rgb(BORDER)).font_weight(FontWeight::SEMIBOLD))
+                    .when(!selected, |d| d.hover(|d| d.text_color(rgb(TEXT))))
+                    .child(m.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.shared.settings.set_mode(m);
+                        cx.notify();
+                    }))
+            }));
 
         let state = if !ready(mode) {
             let (driver, url) = match mode {
@@ -144,11 +153,16 @@ impl MainView {
             .child(row().child(state.flex_1()).map(separator))
             .when(mode == OutputMode::Xbox, |d| {
                 d.child(
-                    toggle_row("positional", "Face buttons by position", "Switch B acts as Xbox A", settings.positional())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.shared.settings.toggle_positional();
-                            cx.notify();
-                        })),
+                    toggle_row(
+                        "positional",
+                        "Face buttons by position",
+                        "Switch B acts as Xbox A",
+                        settings.positional(),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.shared.settings.toggle_positional();
+                        cx.notify();
+                    })),
                 )
             })
             .when(s.hidhide, |d| {
@@ -157,12 +171,14 @@ impl MainView {
                 } else {
                     "Applies while a Pro Controller is plugged in"
                 };
-                d.child(toggle_row("hide", "Hide the wired controller from games", detail, settings.hide_real()).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.shared.settings.toggle_hide_real();
-                        cx.notify();
-                    }),
-                ))
+                d.child(
+                    toggle_row("hide", "Hide the wired controller from games", detail, settings.hide_real()).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.shared.settings.toggle_hide_real();
+                            cx.notify();
+                        }),
+                    ),
+                )
             })
     }
 }
@@ -319,12 +335,7 @@ fn toggle_row(id: &'static str, label: &'static str, detail: &'static str, on: b
         .cursor_pointer()
         .hover(|d| d.bg(rgba(0xffffff08)))
         .child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .child(label)
-                .child(div().text_xs().text_color(rgb(MUTED)).child(detail)),
+            div().flex_1().flex().flex_col().child(label).child(div().text_xs().text_color(rgb(MUTED)).child(detail)),
         )
         .child(switch)
 }

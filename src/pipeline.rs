@@ -66,12 +66,7 @@ impl Slot {
 
 /// One controller's input, sticks calibrated and other controllers' buttons masked off.
 fn frame(slot: Slot, cal: &[StickCalibration; 2], r: &InputReport) -> PadInput {
-    let mut f = PadInput {
-        buttons: r.buttons & slot.buttons(),
-        accel: r.accel,
-        gyro: r.gyro,
-        ..Default::default()
-    };
+    let mut f = PadInput { buttons: r.buttons & slot.buttons(), accel: r.accel, gyro: r.gyro, ..Default::default() };
     match slot {
         Slot::Pro => {
             f.left = cal[0].apply(r.left_raw, STICK_DEADZONE);
@@ -228,9 +223,7 @@ impl Feed {
             .map(|slot| Connected { slot, wired, battery_volts: 0.0 });
         shared.with(|i| {
             let old = std::mem::take(&mut i.controllers);
-            i.controllers = controllers
-                .map(|c| old.iter().find(|o| o.slot == c.slot).copied().unwrap_or(c))
-                .collect();
+            i.controllers = controllers.map(|c| old.iter().find(|o| o.slot == c.slot).copied().unwrap_or(c)).collect();
             i.status = Status::Connected;
         });
     }
@@ -293,7 +286,8 @@ mod tests {
     #[test]
     fn sideways_joycons_map_by_position() {
         // Left: the arrow nearest the player (LEFT) becomes the bottom face button.
-        let l = combine(None, Some(&frame(b::LEFT | b::SR_L | b::L | b::CAPTURE, (1.0, 0.0), (0.0, 0.0))), None).unwrap();
+        let l =
+            combine(None, Some(&frame(b::LEFT | b::SR_L | b::L | b::CAPTURE, (1.0, 0.0), (0.0, 0.0))), None).unwrap();
         assert_eq!(l.buttons, b::B | b::R | b::CAPTURE);
         assert_eq!(l.left, (0.0, 1.0), "pushing toward the rail is up");
         assert_eq!(l.gyro, [-20, 10, 30]);

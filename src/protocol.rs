@@ -225,8 +225,9 @@ impl StickCalibration {
     pub fn parse(data: &[u8]) -> Self {
         let Some(d) = data.get(..9) else { return Self::default() };
         let (center, plus, minus) = (stick_xy(&d[0..3]), stick_xy(&d[3..6]), stick_xy(&d[6..9]));
-        let fits =
-            |c: u16, p: u16, m: u16| (1024..=3072).contains(&c) && (256..=4095 - c).contains(&p) && (256..=c).contains(&m);
+        let fits = |c: u16, p: u16, m: u16| {
+            (1024..=3072).contains(&c) && (256..=4095 - c).contains(&p) && (256..=c).contains(&m)
+        };
         if fits(center.0, plus.0, minus.0) && fits(center.1, plus.1, minus.1) {
             Self { center, plus, minus }
         } else {

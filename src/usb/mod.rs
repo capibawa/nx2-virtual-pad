@@ -41,9 +41,8 @@ pub fn spawn(shared: Shared) {
             // A device that failed before sending input is skipped until it is unplugged.
             let mut failed: Option<CString> = None;
             loop {
-                let present = pro_hid_interfaces()
-                    .inspect_err(|e| log::warn!("listing HID interfaces failed: {e:#}"))
-                    .ok();
+                let present =
+                    pro_hid_interfaces().inspect_err(|e| log::warn!("listing HID interfaces failed: {e:#}")).ok();
                 if present.is_none() || present != seen {
                     seen = present;
                     api.refresh_devices().ok();
@@ -196,7 +195,10 @@ fn read_loop(
             last_init = Instant::now();
             chan.startup(dev);
             if retries == 3 {
-                shared.notice(Tone::Warning, "The wired controller stayed in basic mode: buttons and sticks work, but motion doesn't.");
+                shared.notice(
+                    Tone::Warning,
+                    "The wired controller stayed in basic mode: buttons and sticks work, but motion doesn't.",
+                );
             }
         }
         feed.report(shared, Slot::Pro, &r);

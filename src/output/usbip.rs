@@ -503,10 +503,7 @@ fn exported_device() -> Vec<u8> {
 // ---------------------------------------------------------------- attach / detach
 
 fn detach_port(port: u32) {
-    let _ = Command::new(USBIP_EXE)
-        .args(["detach", "-p", &port.to_string()])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let _ = Command::new(USBIP_EXE).args(["detach", "-p", &port.to_string()]).creation_flags(CREATE_NO_WINDOW).output();
 }
 
 /// Crash recovery: detaches anything still imported from our loopback server.
